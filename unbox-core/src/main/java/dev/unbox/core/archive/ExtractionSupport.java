@@ -1,0 +1,176 @@
+package dev.unbox.core.archive;
+
+import dev.unbox.core.journal.JournalStore;
+import dev.unbox.core.journal.UnboxJournal;
+import dev.unbox.core.model.JobControl;
+import dev.unbox.core.model.ProgressSnapshot;
+import dev.unbox.core.model.UnboxOptions;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Shared copy, filter, progress throttling, and journal-save utilities across archive handlers.
+ */
+final class ExtractionSupport {
+    private static final int BUFFER_SIZE = 256 * 1024; // 256 KB stream buffer
+
+    private ExtractionSupport() {
+    }
+
+    static boolean isSelected(String entryName, Set<String> selected) {
+        if (selected == null || selected.isEmpty()) {
+            return true;
+        }
+        String norm = normalizeName(entryName);
+        if (selected.contains(norm) || selected.contains(entryName)) {
+            return true;
+        }
+        for (String s : selected) {
+            String ns = normalizeName(s);
+            if (ns.endsWith("/") && norm.startsWith(ns)) {
+                return true;
+            }
+            if (!ns.endsWith("/") && norm.startsWith(ns + "/")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static String normalizeName(String name) {
+        String s = name.replace('\\', '/');
+        while (s.startsWith("/")) {
+            s = s.substring(1);
+        }
+        return s;
+    }
+
+    @FunctionalInterface
+    interface ByteProgressCallback {
+        void onChunk(long totalEntryBytesRead) throws IOException;
+    }
+
+    static long copyStream(
+            InputStream in,
+            Path target,
+            JobControl control,
+            ByteProgressCallback chunkCallback,
+            ProgressReporter reporter,
+            String entryName
+    ) throws IOException {
+        if (target.getParent() != null) {
+            Files.createDirectories(target.getParent());
+        }
+        byte[] buffer = new byte[BUFFER_SIZE];
+        long entryBytes = 0;
+        try (OutputStream out = Files.newOutputStream(target)) {
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                if (control != null) {
+                    control.checkpoint();
+                }
+                out.write(buffer, 0, n);
+                entryBytes += n;
+                if (chunkCallback != null) {
+                    chunkCallback.onChunk(entryBytes);
+                }
+                if (reporter != null) {
+                    reporter.addBytes(n, entryName);
+                }
+            }
+            out.flush();
+        }
+        return entryBytes;
+    }
+
+    static void recordEntryDone(Path journalPath, UnboxJournal journal, String entryName, long bytesFreed) throws IOException {
+        if (journal == null || journalPath == null) {
+            return;
+        }
+        synchronized (journal) {
+            journal.completedEntries.add(entryName);
+            journal.archiveBytesFreed = bytesFreed;
+            JournalStore.saveAtomic(journalPath, journal);
+        }
+    }
+
+    static final class ProgressReporter {
+        private final ProgressSnapshot.Listener listener;
+        private final long startNanos = System.nanoTime();
+        private final AtomicLong bytesExtracted = new AtomicLong();
+        private final AtomicInteger entriesDone = new AtomicInteger();
+        private volatile long totalBytesExpected;
+        private volatile int totalEntries;
+        private volatile long archiveBytesFreedOrSkipped;
+        private volatile ProgressSnapshot.Phase phase = ProgressSnapshot.Phase.EXTRACTING;
+        private volatile long lastEmitNanos = 0;
+
+        ProgressReporter(ProgressSnapshot.Listener listener, long totalBytesExpected, int totalEntries) {
+            this.listener = listener == null ? ProgressSnapshot.Listener.noop() : listener;
+            this.totalBytesExpected = totalBytesExpected;
+            this.totalEntries = totalEntries;
+        }
+
+        void setPhase(ProgressSnapshot.Phase phase) {
+            this.phase = phase;
+        }
+
+        void setTotals(long totalBytesExpected, int totalEntries) {
+            this.totalBytesExpected = totalBytesExpected;
+            this.totalEntries = totalEntries;
+        }
+
+        void setArchiveBytesFreedOrSkipped(long bytes) {
+            this.archiveBytesFreedOrSkipped = bytes;
+        }
+
+        void addBytes(long delta, String currentEntry) {
+            long total = bytesExtracted.addAndGet(delta);
+            long now = System.nanoTime();
+            if (now - lastEmitNanos >= 150_000_000L) { // ~6-7 UI/CLI updates/sec
+                lastEmitNanos = now;
+                emit(currentEntry, total, "Extracting " + currentEntry);
+            }
+        }
+
+        void incrementEntriesDone(String currentEntry, String message) {
+            entriesDone.incrementAndGet();
+            emit(currentEntry, bytesExtracted.get(), message);
+        }
+
+        void emitNow(String currentEntry, String message) {
+            emit(currentEntry, bytesExtracted.get(), message);
+        }
+
+        long getBytesExtracted() {
+            return bytesExtracted.get();
+        }
+
+        int getEntriesDone() {
+            return entriesDone.get();
+        }
+
+        private void emit(String currentEntry, long extracted, String message) {
+            double secs = Math.max(0.001, (System.nanoTime() - startNanos) / 1_000_000_000.0);
+            long bps = (long) (extracted / secs);
+            listener.onProgress(new ProgressSnapshot(
+                    phase,
+                    currentEntry,
+                    extracted,
+                    totalBytesExpected,
+                    archiveBytesFreedOrSkipped,
+                    entriesDone.get(),
+                    totalEntries,
+                    bps,
+                    message
+            ));
+        }
+    }
+}

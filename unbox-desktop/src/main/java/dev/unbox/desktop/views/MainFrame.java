@@ -1,0 +1,468 @@
+package dev.unbox.desktop.views;
+
+import dev.unbox.core.model.ArchiveEntryInfo;
+import dev.unbox.core.model.PreflightReport;
+import dev.unbox.core.model.ProgressSnapshot;
+import dev.unbox.core.model.RemoteArchivePreview;
+import dev.unbox.core.model.UnboxOptions;
+import dev.unbox.core.preflight.PreflightAnalyzer;
+import dev.unbox.core.util.UnboxUtils;
+import dev.unbox.desktop.service.UnboxJobService;
+import dev.unbox.desktop.theme.UnboxTheme;
+
+import javax.swing.BorderFactory;
+import javax.swing.Box;
+import javax.swing.BoxLayout;
+import javax.swing.JButton;
+import javax.swing.JCheckBox;
+import javax.swing.JFileChooser;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JPasswordField;
+import javax.swing.JProgressBar;
+import javax.swing.JScrollPane;
+import javax.swing.JSpinner;
+import javax.swing.JTextField;
+import javax.swing.JToggleButton;
+import javax.swing.SpinnerNumberModel;
+import javax.swing.SwingUtilities;
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.awt.Font;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.Insets;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.dnd.DnDConstants;
+import java.awt.dnd.DropTarget;
+import java.awt.dnd.DropTargetDropEvent;
+import java.io.File;
+import java.net.URI;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * Main Unbox Desktop window featuring URL stream-unpacking, drag-and-drop local shrinking,
+ * remote archive preview/picker, and a live queue themed in Eosine Pink & Neutral Gray.
+ */
+public class MainFrame extends JFrame {
+    private final UnboxJobService jobService;
+
+    private final JTextField sourceField = new JTextField();
+    private final JTextField outputField = new JTextField(Path.of(System.getProperty("user.home"), "Downloads", "Unboxed").toString());
+    private final JPasswordField passwordField = new JPasswordField();
+    private final JSpinner threadsSpinner = new JSpinner(new SpinnerNumberModel(4, 1, 12, 1));
+    private final JCheckBox keepArchiveCheck = new JCheckBox("Keep original archive (uses standard 2x space)");
+    private final JLabel freeSpaceBadge = new JLabel();
+    private final JLabel preflightLabel = new JLabel("Paste a download URL or drop a local archive (.zip, .7z, .rar, .tar.*, .001).");
+    private final JPanel jobsListPanel = new JPanel();
+
+    public MainFrame(UnboxJobService jobService) {
+        this.jobService = jobService;
+        setTitle("Unbox — Zero-Overhead Archive Extractor");
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setSize(940, 680);
+        setMinimumSize(new Dimension(780, 560));
+        setLocationRelativeTo(null);
+
+        buildUi();
+        refreshDiskSpaceBadge();
+        jobService.addChangeListener(() -> SwingUtilities.invokeLater(this::refreshJobsPanel));
+    }
+
+    private void buildUi() {
+        JPanel root = new JPanel(new BorderLayout(14, 14));
+        root.setBackground(UnboxTheme.bg());
+        root.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
+
+        root.add(buildHeader(), BorderLayout.NORTH);
+
+        JPanel center = new JPanel(new BorderLayout(14, 14));
+        center.setOpaque(false);
+        center.add(buildTaskCard(), BorderLayout.NORTH);
+        center.add(buildQueueCard(), BorderLayout.CENTER);
+        root.add(center, BorderLayout.CENTER);
+
+        setContentPane(root);
+    }
+
+    private JPanel buildHeader() {
+        JPanel header = new JPanel(new BorderLayout());
+        header.setOpaque(false);
+
+        JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        left.setOpaque(false);
+
+        JLabel title = new JLabel("Unbox");
+        title.setFont(new Font("Segoe UI", Font.BOLD, 24));
+        title.setForeground(UnboxTheme.EOSINE_PINK);
+
+        JLabel subtitle = new JLabel("Stream-Unpack Links & Shrink Local Archives");
+        subtitle.setFont(new Font("Segoe UI", Font.PLAIN, 13));
+        subtitle.setForeground(UnboxTheme.muted());
+
+        left.add(title);
+        left.add(subtitle);
+
+        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
+        right.setOpaque(false);
+        freeSpaceBadge.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        freeSpaceBadge.setForeground(UnboxTheme.text());
+        freeSpaceBadge.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(UnboxTheme.NEUTRAL_GRAY, 1, true),
+                BorderFactory.createEmptyBorder(5, 10, 5, 10)
+        ));
+
+        JToggleButton themeBtn = new JToggleButton(UnboxTheme.isDarkMode() ? "Light Mode" : "Dark Mode", UnboxTheme.isDarkMode());
+        themeBtn.addActionListener(e -> {
+            UnboxTheme.apply(themeBtn.isSelected());
+            SwingUtilities.updateComponentTreeUI(this);
+            buildUi();
+            refreshDiskSpaceBadge();
+            refreshJobsPanel();
+            revalidate();
+            repaint();
+        });
+
+        right.add(freeSpaceBadge);
+        right.add(themeBtn);
+        header.add(left, BorderLayout.WEST);
+        header.add(right, BorderLayout.EAST);
+        return header;
+    }
+
+    private JPanel buildTaskCard() {
+        JPanel card = UnboxTheme.cardPanel();
+        card.setLayout(new GridBagLayout());
+        installDropTarget(card);
+
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(5, 5, 5, 5);
+        g.fill = GridBagConstraints.HORIZONTAL;
+
+        // Row 0: Source URL or File
+        g.gridx = 0; g.gridy = 0; g.weightx = 0;
+        JLabel srcLbl = new JLabel("Link or File:");
+        srcLbl.setFont(new Font("Segoe UI", Font.BOLD, 13));
+        card.add(srcLbl, g);
+
+        g.gridx = 1; g.weightx = 1;
+        sourceField.putClientProperty("JTextField.placeholderText", "https://example.com/huge.zip  OR  drop/browse a local .zip / .7z / .rar / .tar.gz / .001");
+        card.add(sourceField, g);
+
+        g.gridx = 2; g.weightx = 0;
+        JButton browseFileBtn = UnboxTheme.secondaryButton("Browse File...");
+        browseFileBtn.addActionListener(e -> chooseSourceFile());
+        card.add(browseFileBtn, g);
+
+        // Row 1: Output Folder
+        g.gridx = 0; g.gridy = 1; g.weightx = 0;
+        JLabel outLbl = new JLabel("Extract To:");
+        outLbl.setFont(new Font("Segoe UI", Font.BOLD, 13));
+        card.add(outLbl, g);
+
+        g.gridx = 1; g.weightx = 1;
+        card.add(outputField, g);
+
+        g.gridx = 2; g.weightx = 0;
+        JButton browseOutBtn = UnboxTheme.secondaryButton("Choose Folder...");
+        browseOutBtn.addActionListener(e -> chooseOutputDir());
+        card.add(browseOutBtn, g);
+
+        // Row 2: Options
+        g.gridx = 0; g.gridy = 2; g.weightx = 0;
+        JLabel optLbl = new JLabel("Options:");
+        optLbl.setFont(new Font("Segoe UI", Font.BOLD, 13));
+        card.add(optLbl, g);
+
+        g.gridx = 1; g.gridwidth = 2; g.weightx = 1;
+        JPanel optsRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        optsRow.setOpaque(false);
+        passwordField.setColumns(14);
+        passwordField.putClientProperty("JTextField.placeholderText", "Password (optional)");
+        optsRow.add(new JLabel("Password:"));
+        optsRow.add(passwordField);
+        optsRow.add(new JLabel("Threads:"));
+        optsRow.add(threadsSpinner);
+        keepArchiveCheck.setOpaque(false);
+        optsRow.add(keepArchiveCheck);
+        card.add(optsRow, g);
+
+        // Row 3: Preflight status + Actions
+        g.gridx = 0; g.gridy = 3; g.gridwidth = 2; g.weightx = 1;
+        preflightLabel.setForeground(UnboxTheme.muted());
+        card.add(preflightLabel, g);
+
+        g.gridx = 2; g.gridwidth = 1; g.weightx = 0;
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        actions.setOpaque(false);
+
+        JButton checkBtn = UnboxTheme.secondaryButton("Check Space");
+        checkBtn.addActionListener(e -> runSpaceCheck());
+
+        JButton previewBtn = UnboxTheme.secondaryButton("Preview & Pick");
+        previewBtn.addActionListener(e -> runPreviewAndPick());
+
+        JButton startBtn = UnboxTheme.primaryButton("Unbox Now");
+        startBtn.addActionListener(e -> startJob(null));
+
+        actions.add(checkBtn);
+        actions.add(previewBtn);
+        actions.add(startBtn);
+        card.add(actions, g);
+
+        return card;
+    }
+
+    private JPanel buildQueueCard() {
+        JPanel card = UnboxTheme.cardPanel();
+        card.setLayout(new BorderLayout(8, 10));
+
+        JLabel header = new JLabel("Active & Completed Jobs");
+        header.setFont(new Font("Segoe UI", Font.BOLD, 15));
+        header.setForeground(UnboxTheme.text());
+        card.add(header, BorderLayout.NORTH);
+
+        jobsListPanel.setLayout(new BoxLayout(jobsListPanel, BoxLayout.Y_AXIS));
+        jobsListPanel.setOpaque(false);
+        JScrollPane scroll = new JScrollPane(jobsListPanel);
+        scroll.setBorder(BorderFactory.createEmptyBorder());
+        scroll.getViewport().setOpaque(false);
+        scroll.setOpaque(false);
+        card.add(scroll, BorderLayout.CENTER);
+        return card;
+    }
+
+    private void refreshJobsPanel() {
+        jobsListPanel.removeAll();
+        List<UnboxJobService.UnboxJob> jobs = jobService.getJobs();
+        if (jobs.isEmpty()) {
+            JLabel empty = new JLabel("No jobs yet. Paste a link or drop a file above and click 'Unbox Now'.");
+            empty.setForeground(UnboxTheme.muted());
+            empty.setBorder(BorderFactory.createEmptyBorder(18, 6, 18, 6));
+            jobsListPanel.add(empty);
+        } else {
+            for (UnboxJobService.UnboxJob job : jobs) {
+                jobsListPanel.add(buildJobRow(job));
+                jobsListPanel.add(Box.createVerticalStrut(10));
+            }
+        }
+        jobsListPanel.revalidate();
+        jobsListPanel.repaint();
+        refreshDiskSpaceBadge();
+    }
+
+    private JPanel buildJobRow(UnboxJobService.UnboxJob job) {
+        JPanel row = new JPanel(new BorderLayout(10, 6));
+        row.setBackground(UnboxTheme.bg());
+        row.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(UnboxTheme.border(), 1, true),
+                BorderFactory.createEmptyBorder(10, 12, 10, 12)
+        ));
+        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 110));
+
+        ProgressSnapshot p = job.progress;
+        JPanel top = new JPanel(new BorderLayout());
+        top.setOpaque(false);
+        JLabel title = new JLabel(job.title);
+        title.setFont(new Font("Segoe UI", Font.BOLD, 13));
+        JLabel badge = new JLabel(p.phase().name() + "  |  Saved/Freed: " + UnboxUtils.formatBytes(p.archiveBytesFreedOrSkipped()));
+        badge.setForeground(p.phase() == ProgressSnapshot.Phase.COMPLETED ? UnboxTheme.SUCCESS_GREEN : UnboxTheme.EOSINE_PINK);
+        badge.setFont(new Font("Segoe UI", Font.BOLD, 12));
+        top.add(title, BorderLayout.WEST);
+        top.add(badge, BorderLayout.EAST);
+
+        JProgressBar bar = new JProgressBar(0, 1000);
+        bar.setValue((int) Math.round(p.percent() * 10.0));
+        bar.setStringPainted(true);
+        bar.setString(String.format("%.1f%%  (%s / %s)  •  %s/s",
+                p.percent(),
+                UnboxUtils.formatBytes(p.bytesExtracted()),
+                p.totalBytesExpected() > 0 ? UnboxUtils.formatBytes(p.totalBytesExpected()) : "?",
+                UnboxUtils.formatBytes(p.bytesPerSecond())));
+
+        JPanel bottom = new JPanel(new BorderLayout());
+        bottom.setOpaque(false);
+        JLabel msg = new JLabel(job.error != null ? "Error: " + job.error : p.message());
+        msg.setForeground(job.error != null ? Color.RED : UnboxTheme.muted());
+        bottom.add(msg, BorderLayout.WEST);
+
+        if (p.phase() != ProgressSnapshot.Phase.COMPLETED
+                && p.phase() != ProgressSnapshot.Phase.FAILED
+                && p.phase() != ProgressSnapshot.Phase.CANCELLED) {
+            JPanel btns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+            btns.setOpaque(false);
+            JButton pauseBtn = UnboxTheme.secondaryButton(job.control.isPaused() ? "Resume" : "Pause");
+            pauseBtn.addActionListener(e -> jobService.togglePause(job));
+            JButton cancelBtn = UnboxTheme.secondaryButton("Cancel");
+            cancelBtn.addActionListener(e -> jobService.cancel(job));
+            btns.add(pauseBtn);
+            btns.add(cancelBtn);
+            bottom.add(btns, BorderLayout.EAST);
+        }
+
+        row.add(top, BorderLayout.NORTH);
+        row.add(bar, BorderLayout.CENTER);
+        row.add(bottom, BorderLayout.SOUTH);
+        return row;
+    }
+
+    private void runSpaceCheck() {
+        String src = sourceField.getText().trim();
+        if (src.isEmpty() || isHttp(src)) {
+            preflightLabel.setText("Remote links stream straight to disk (0 bytes archive saved). Click 'Preview & Pick' to check remote file sizes.");
+            return;
+        }
+        try {
+            PreflightReport report = jobService.checkLocal(Path.of(src), Path.of(outputField.getText().trim()), new String(passwordField.getPassword()));
+            preflightLabel.setText(report.summary());
+            preflightLabel.setForeground(report.feasible() ? UnboxTheme.SUCCESS_GREEN : Color.RED);
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "Check failed: " + ex.getMessage(), "Unbox", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void runPreviewAndPick() {
+        String src = sourceField.getText().trim();
+        if (src.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Enter a link or choose an archive file first.");
+            return;
+        }
+        preflightLabel.setText("Inspecting archive entries...");
+        new Thread(() -> {
+            try {
+                UnboxOptions opts = buildBaseOptions(null, true);
+                List<ArchiveEntryInfo> entries;
+                String note;
+                if (isHttp(src)) {
+                    RemoteArchivePreview preview = jobService.previewRemote(URI.create(src), opts);
+                    entries = preview.entries();
+                    note = preview.format() + " — " + preview.note();
+                } else {
+                    entries = jobService.previewLocal(Path.of(src), new String(passwordField.getPassword()));
+                    note = "Local archive preview (" + entries.size() + " entries)";
+                }
+                SwingUtilities.invokeLater(() -> {
+                    preflightLabel.setText(note);
+                    if (entries.isEmpty()) {
+                        JOptionPane.showMessageDialog(this, note);
+                        return;
+                    }
+                    EntryPickerDialog dialog = new EntryPickerDialog(this, "Preview & Pick Files", entries, note);
+                    if (dialog.showDialog()) {
+                        startJob(dialog.getSelectedResult());
+                    }
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, "Preview failed: " + ex.getMessage(), "Unbox", JOptionPane.ERROR_MESSAGE));
+            }
+        }).start();
+    }
+
+    private void startJob(Set<String> selectedEntries) {
+        String src = sourceField.getText().trim();
+        if (src.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Please paste a URL or select a local archive.");
+            return;
+        }
+        Path outDir = Path.of(outputField.getText().trim());
+        boolean keep = keepArchiveCheck.isSelected() || (selectedEntries != null && !selectedEntries.isEmpty());
+
+        if (isHttp(src)) {
+            UnboxOptions opts = buildBaseOptions(selectedEntries, true);
+            jobService.submitRemote(URI.create(src), opts);
+            return;
+        }
+
+        Path archivePath = Path.of(src);
+        try {
+            PreflightReport report = jobService.checkLocal(archivePath, outDir, new String(passwordField.getPassword()));
+            preflightLabel.setText(report.summary());
+            if (!keep && !report.feasible()) {
+                JOptionPane.showMessageDialog(this, "Not enough free space:\n" + report.summary(), "Space Check Failed", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            if (!keep) {
+                int ans = JOptionPane.showConfirmDialog(
+                        this,
+                        report.summary() + "\n\nUnbox will shrink and delete the source archive as files extract.\nContinue?",
+                        "Confirm In-Place Shrink Extraction",
+                        JOptionPane.YES_NO_OPTION
+                );
+                if (ans != JOptionPane.YES_OPTION) {
+                    return;
+                }
+            }
+            UnboxOptions opts = buildBaseOptions(selectedEntries, !keep);
+            jobService.submitLocal(archivePath, opts);
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "Could not start job: " + ex.getMessage(), "Unbox", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private UnboxOptions buildBaseOptions(Set<String> selected, boolean confirmShrink) {
+        Path outDir = Path.of(outputField.getText().trim());
+        boolean keep = keepArchiveCheck.isSelected() || (selected != null && !selected.isEmpty());
+        return UnboxOptions.builder(outDir)
+                .password(new String(passwordField.getPassword()))
+                .threads((Integer) threadsSpinner.getValue())
+                .selectedEntries(selected)
+                .confirmShrinkInPlace(confirmShrink)
+                .keepArchive(keep)
+                .build();
+    }
+
+    private void chooseSourceFile() {
+        JFileChooser fc = new JFileChooser();
+        if (fc.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            sourceField.setText(fc.getSelectedFile().getAbsolutePath());
+            runSpaceCheck();
+        }
+    }
+
+    private void chooseOutputDir() {
+        JFileChooser fc = new JFileChooser();
+        fc.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        if (fc.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            outputField.setText(fc.getSelectedFile().getAbsolutePath());
+            refreshDiskSpaceBadge();
+        }
+    }
+
+    private void refreshDiskSpaceBadge() {
+        try {
+            long free = PreflightAnalyzer.getUsableSpace(Path.of(outputField.getText().trim()));
+            freeSpaceBadge.setText("Free Space: " + UnboxUtils.formatBytes(free));
+        } catch (Exception ignored) {
+            freeSpaceBadge.setText("Free Space: --");
+        }
+    }
+
+    private void installDropTarget(JPanel target) {
+        new DropTarget(target, new java.awt.dnd.DropTargetAdapter() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public void drop(DropTargetDropEvent dtde) {
+                try {
+                    dtde.acceptDrop(DnDConstants.ACTION_COPY);
+                    List<File> files = (List<File>) dtde.getTransferable().getTransferData(DataFlavor.javaFileListFlavor);
+                    if (!files.isEmpty()) {
+                        sourceField.setText(files.get(0).getAbsolutePath());
+                        runSpaceCheck();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    private static boolean isHttp(String s) {
+        String lower = s.toLowerCase();
+        return lower.startsWith("http://") || lower.startsWith("https://");
+    }
+}

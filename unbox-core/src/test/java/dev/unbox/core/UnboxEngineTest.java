@@ -1,0 +1,249 @@
+package dev.unbox.core;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import dev.unbox.core.archive.UnboxEngine;
+import dev.unbox.core.model.ArchiveFormat;
+import dev.unbox.core.model.JobControl;
+import dev.unbox.core.model.PreflightReport;
+import dev.unbox.core.model.ProgressSnapshot;
+import dev.unbox.core.model.RemoteArchivePreview;
+import dev.unbox.core.model.UnboxOptions;
+import dev.unbox.core.model.UnboxResult;
+import dev.unbox.core.util.UnboxUtils;
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
+import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile;
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class UnboxEngineTest {
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void detectsFormatsAndBlocksZipSlip() {
+        assertEquals(ArchiveFormat.ZIP, ArchiveFormat.detectFromName("https://example.com/data.zip?token=123"));
+        assertEquals(ArchiveFormat.TAR_ZST, ArchiveFormat.detectFromName("model.tar.zst"));
+        assertEquals(ArchiveFormat.SPLIT_ZIP, ArchiveFormat.detectFromName("game.zip.001"));
+        assertEquals(ArchiveFormat.SPLIT_RAR, ArchiveFormat.detectFromName("pack.part01.rar"));
+
+        Path out = tempDir.resolve("out");
+        assertThrows(IOException.class, () -> UnboxUtils.safeResolve(out, "../../etc/passwd"));
+    }
+
+    @Test
+    void streamsRemoteZipWithRangeAndSelectiveFilter() throws Exception {
+        byte[] zipBytes = buildSampleZip(
+                "docs/readme.txt", "Hello Unbox!".repeat(200),
+                "assets/big.bin", "0123456789ABCDEF".repeat(2000)
+        );
+
+        HttpServer server = startRangeServer("/bundle.zip", zipBytes, true);
+        try {
+            URI uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/bundle.zip");
+            UnboxEngine engine = new UnboxEngine();
+
+            RemoteArchivePreview preview = engine.listRemote(uri, UnboxOptions.builder(tempDir).build());
+            assertEquals(ArchiveFormat.ZIP, preview.format());
+            assertTrue(preview.previewComplete());
+            assertEquals(2, preview.entries().size());
+
+            // Selective extraction: only docs/readme.txt
+            Path selectiveOut = tempDir.resolve("selective");
+            UnboxResult res1 = engine.extractRemote(
+                    uri,
+                    UnboxOptions.builder(selectiveOut).selectedEntries(Set.of("docs/readme.txt")).build(),
+                    ProgressSnapshot.Listener.noop(),
+                    new JobControl()
+            );
+            assertTrue(res1.success());
+            assertTrue(Files.exists(selectiveOut.resolve("docs/readme.txt")));
+            assertFalse(Files.exists(selectiveOut.resolve("assets/big.bin")));
+            assertEquals("Hello Unbox!".repeat(200), Files.readString(selectiveOut.resolve("docs/readme.txt")));
+
+            // Full parallel extraction
+            Path fullOut = tempDir.resolve("full");
+            UnboxResult res2 = engine.extractRemote(
+                    uri,
+                    UnboxOptions.builder(fullOut).threads(2).build(),
+                    ProgressSnapshot.Listener.noop(),
+                    new JobControl()
+            );
+            assertTrue(res2.success());
+            assertEquals("0123456789ABCDEF".repeat(2000), Files.readString(fullOut.resolve("assets/big.bin")));
+            assertFalse(Files.exists(fullOut.resolve("bundle.zip")));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void streamsRemoteTarGzWithoutRange() throws Exception {
+        byte[] tarGzBytes = buildSampleTarGz("folder/note.txt", "Tar streaming works!");
+        HttpServer server = startRangeServer("/pack.tar.gz", tarGzBytes, false);
+        try {
+            URI uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/pack.tar.gz");
+            UnboxEngine engine = new UnboxEngine();
+            Path out = tempDir.resolve("tar-out");
+            UnboxResult res = engine.extractRemote(uri, UnboxOptions.builder(out).build(), ProgressSnapshot.Listener.noop(), new JobControl());
+            assertTrue(res.success());
+            assertEquals("Tar streaming works!", Files.readString(out.resolve("folder/note.txt")));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void extractsLocalZipInPlaceAndDeletesSource() throws Exception {
+        byte[] zipBytes = buildSampleZip(
+                "a.txt", "Alpha ".repeat(500),
+                "sub/b.txt", "Beta ".repeat(500)
+        );
+        Path zipPath = tempDir.resolve("local.zip");
+        Files.write(zipPath, zipBytes);
+
+        Path out = tempDir.resolve("local-out");
+        UnboxEngine engine = new UnboxEngine();
+
+        PreflightReport report = engine.checkLocal(zipPath, out, null);
+        assertTrue(report.feasible());
+        assertEquals(PreflightReport.ShrinkStrategy.REVERSE_TRUNCATE, report.strategy());
+
+        // Requires explicit confirmation
+        assertThrows(IllegalStateException.class, () ->
+                engine.extractLocalInPlace(zipPath, UnboxOptions.builder(out).confirmShrinkInPlace(false).build(),
+                        ProgressSnapshot.Listener.noop(), new JobControl()));
+
+        UnboxResult res = engine.extractLocalInPlace(
+                zipPath,
+                UnboxOptions.builder(out).confirmShrinkInPlace(true).build(),
+                ProgressSnapshot.Listener.noop(),
+                new JobControl()
+        );
+        assertTrue(res.success());
+        assertTrue(res.archiveDeleted());
+        assertFalse(Files.exists(zipPath));
+        assertEquals("Alpha ".repeat(500), Files.readString(out.resolve("a.txt")));
+        assertEquals("Beta ".repeat(500), Files.readString(out.resolve("sub/b.txt")));
+    }
+
+    @Test
+    void extractsLocal7zAndSplitZipInPlace() throws Exception {
+        // 1. Local 7z
+        Path sevenZPath = tempDir.resolve("data.7z");
+        try (SevenZOutputFile sz = new SevenZOutputFile(sevenZPath.toFile())) {
+            byte[] payload = "SevenZipPayload".getBytes(StandardCharsets.UTF_8);
+            SevenZArchiveEntry entry = new SevenZArchiveEntry();
+            entry.setName("inner/hello.txt");
+            entry.setSize(payload.length);
+            sz.putArchiveEntry(entry);
+            sz.write(payload);
+            sz.closeArchiveEntry();
+        }
+        Path out7z = tempDir.resolve("out-7z");
+        UnboxEngine engine = new UnboxEngine();
+        UnboxResult r7z = engine.extractLocalInPlace(sevenZPath, UnboxOptions.builder(out7z).confirmShrinkInPlace(true).build(),
+                ProgressSnapshot.Listener.noop(), new JobControl());
+        assertTrue(r7z.success());
+        assertFalse(Files.exists(sevenZPath));
+        assertEquals("SevenZipPayload", Files.readString(out7z.resolve("inner/hello.txt")));
+
+        // 2. Split .zip.001 + .zip.002
+        byte[] zipBytes = buildSampleZip("part1.txt", "First".repeat(500), "part2.txt", "Second".repeat(500));
+        int mid = zipBytes.length / 2;
+        Path p1 = tempDir.resolve("split.zip.001");
+        Path p2 = tempDir.resolve("split.zip.002");
+        Files.write(p1, Arrays.copyOfRange(zipBytes, 0, mid));
+        Files.write(p2, Arrays.copyOfRange(zipBytes, mid, zipBytes.length));
+
+        Path outSplit = tempDir.resolve("out-split");
+        UnboxResult rSplit = engine.extractLocalInPlace(p1, UnboxOptions.builder(outSplit).confirmShrinkInPlace(true).build(),
+                ProgressSnapshot.Listener.noop(), new JobControl());
+        assertTrue(rSplit.success());
+        assertFalse(Files.exists(p1));
+        assertFalse(Files.exists(p2));
+        assertEquals("Second".repeat(500), Files.readString(outSplit.resolve("part2.txt")));
+    }
+
+    private static byte[] buildSampleZip(String name1, String body1, String name2, String body2) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(baos)) {
+            zos.putNextEntry(new ZipEntry(name1));
+            zos.write(body1.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+
+            zos.putNextEntry(new ZipEntry(name2));
+            zos.write(body2.getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        return baos.toByteArray();
+    }
+
+    private static byte[] buildSampleTarGz(String name, String body) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (GzipCompressorOutputStream gz = new GzipCompressorOutputStream(baos);
+             TarArchiveOutputStream tos = new TarArchiveOutputStream(gz)) {
+            byte[] data = body.getBytes(StandardCharsets.UTF_8);
+            TarArchiveEntry entry = new TarArchiveEntry(name);
+            entry.setSize(data.length);
+            tos.putArchiveEntry(entry);
+            tos.write(data);
+            tos.closeArchiveEntry();
+        }
+        return baos.toByteArray();
+    }
+
+    private static HttpServer startRangeServer(String path, byte[] data, boolean supportRange) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(path, (HttpExchange ex) -> {
+            String method = ex.getRequestMethod();
+            String range = ex.getRequestHeaders().getFirst("Range");
+            if (supportRange) {
+                ex.getResponseHeaders().set("Accept-Ranges", "bytes");
+            }
+            if ("HEAD".equalsIgnoreCase(method)) {
+                ex.getResponseHeaders().set("Content-Length", String.valueOf(data.length));
+                ex.sendResponseHeaders(200, -1);
+                ex.close();
+                return;
+            }
+            if (supportRange && range != null && range.startsWith("bytes=")) {
+                String[] parts = range.substring("bytes=".length()).split("-");
+                int start = Integer.parseInt(parts[0]);
+                int end = parts.length > 1 && !parts[1].isEmpty() ? Math.min(data.length - 1, Integer.parseInt(parts[1])) : data.length - 1;
+                int len = end - start + 1;
+                ex.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + data.length);
+                ex.sendResponseHeaders(206, len);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(data, start, len);
+                }
+                return;
+            }
+            ex.sendResponseHeaders(200, data.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(data);
+            }
+        });
+        server.start();
+        return server;
+    }
+}

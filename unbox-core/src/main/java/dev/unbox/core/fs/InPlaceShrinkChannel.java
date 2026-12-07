@@ -1,0 +1,101 @@
+package dev.unbox.core.fs;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.SeekableByteChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Local SeekableByteChannel supporting both tail truncation (for ZIP reverse-unpacking)
+ * and NTFS sparse hole-punching (for linear/solid archives).
+ */
+public class InPlaceShrinkChannel implements SeekableByteChannel {
+    private final Path path;
+    private final FileChannel delegate;
+    private final boolean readOnly;
+    private final AtomicLong bytesFreed = new AtomicLong();
+
+    public InPlaceShrinkChannel(Path path, boolean readOnly) throws IOException {
+        this.path = path;
+        this.readOnly = readOnly;
+        this.delegate = readOnly
+                ? FileChannel.open(path, StandardOpenOption.READ)
+                : FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE);
+    }
+
+    public Path path() {
+        return path;
+    }
+
+    public long getBytesFreed() {
+        return bytesFreed.get();
+    }
+
+    public synchronized long punchHole(long startOffset, long endOffset) throws IOException {
+        if (readOnly) {
+            return 0L;
+        }
+        long freed = NtfsSparseSupport.punchHole(path, startOffset, endOffset);
+        bytesFreed.addAndGet(freed);
+        return freed;
+    }
+
+    public synchronized long truncateTail(long newSize) throws IOException {
+        if (readOnly) {
+            return 0L;
+        }
+        long before = delegate.size();
+        if (newSize >= 0 && newSize < before) {
+            delegate.truncate(newSize);
+            long diff = before - newSize;
+            bytesFreed.addAndGet(diff);
+            return diff;
+        }
+        return 0L;
+    }
+
+    @Override
+    public int read(ByteBuffer dst) throws IOException {
+        return delegate.read(dst);
+    }
+
+    @Override
+    public int write(ByteBuffer src) throws IOException {
+        return delegate.write(src);
+    }
+
+    @Override
+    public long position() throws IOException {
+        return delegate.position();
+    }
+
+    @Override
+    public SeekableByteChannel position(long newPosition) throws IOException {
+        delegate.position(newPosition);
+        return this;
+    }
+
+    @Override
+    public long size() throws IOException {
+        return delegate.size();
+    }
+
+    @Override
+    public SeekableByteChannel truncate(long size) throws IOException {
+        truncateTail(size);
+        return this;
+    }
+
+    @Override
+    public boolean isOpen() {
+        return delegate.isOpen();
+    }
+
+    @Override
+    public void close() throws IOException {
+        delegate.close();
+    }
+}

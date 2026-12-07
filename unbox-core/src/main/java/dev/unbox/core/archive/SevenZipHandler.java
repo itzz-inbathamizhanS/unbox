@@ -1,0 +1,129 @@
+package dev.unbox.core.archive;
+
+import dev.unbox.core.fs.InPlaceShrinkChannel;
+import dev.unbox.core.fs.NtfsSparseSupport;
+import dev.unbox.core.journal.UnboxJournal;
+import dev.unbox.core.model.ArchiveEntryInfo;
+import dev.unbox.core.model.JobControl;
+import dev.unbox.core.model.ProgressSnapshot;
+import dev.unbox.core.model.UnboxOptions;
+import dev.unbox.core.util.UnboxUtils;
+import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
+import org.apache.commons.compress.archivers.sevenz.SevenZFile;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.channels.SeekableByteChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * SeekableByteChannel-backed 7z extractor supporting remote HTTP Range streaming
+ * and local NTFS sparse hole-punching / split part cleanup.
+ */
+final class SevenZipHandler {
+    private SevenZipHandler() {
+    }
+
+    static List<ArchiveEntryInfo> listEntries(SeekableByteChannel channel, String password) throws IOException {
+        SevenZFile.Builder builder = SevenZFile.builder().setSeekableByteChannel(channel);
+        if (password != null && !password.isEmpty()) {
+            builder.setPassword(password.toCharArray());
+        }
+        List<ArchiveEntryInfo> list = new ArrayList<>();
+        try (SevenZFile sevenZ = builder.get()) {
+            for (SevenZArchiveEntry entry : sevenZ.getEntries()) {
+                list.add(new ArchiveEntryInfo(
+                        entry.getName(),
+                        entry.getSize(),
+                        -1L,
+                        entry.isDirectory(),
+                        -1L,
+                        entry.getHasCrc() ? entry.getCrcValue() : -1L,
+                        false
+                ));
+            }
+        }
+        return list;
+    }
+
+    static void extract(
+            SeekableByteChannel channel,
+            UnboxOptions options,
+            ExtractionSupport.ProgressReporter reporter,
+            JobControl control,
+            Path journalPath,
+            UnboxJournal journal
+    ) throws IOException {
+        SevenZFile.Builder builder = SevenZFile.builder().setSeekableByteChannel(channel);
+        if (options.password() != null && !options.password().isEmpty()) {
+            builder.setPassword(options.password().toCharArray());
+        }
+
+        try (SevenZFile sevenZ = builder.get()) {
+            List<SevenZArchiveEntry> all = new ArrayList<>();
+            long totalExpected = 0;
+            for (SevenZArchiveEntry e : sevenZ.getEntries()) {
+                all.add(e);
+                if (!e.isDirectory() && ExtractionSupport.isSelected(e.getName(), options.selectedEntries())) {
+                    totalExpected += Math.max(0L, e.getSize());
+                }
+            }
+            reporter.setTotals(totalExpected, all.size());
+            if (journal != null) {
+                journal.totalBytesExpected = totalExpected;
+            }
+
+            long lastPunchedPos = 32L; // Preserve 7z 32-byte start signature while scanning
+            SevenZArchiveEntry entry;
+            while ((entry = sevenZ.getNextEntry()) != null) {
+                if (control != null) {
+                    control.checkpoint();
+                }
+                String name = entry.getName();
+                if (!ExtractionSupport.isSelected(name, options.selectedEntries())) {
+                    continue;
+                }
+                if (journal != null && journal.completedEntries.contains(name)) {
+                    continue;
+                }
+
+                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
+                if (entry.isDirectory()) {
+                    Files.createDirectories(target);
+                } else {
+                    reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
+                    try (InputStream entryStream = sevenZ.getInputStream(entry)) {
+                        ExtractionSupport.copyStream(entryStream, target, control, null, reporter, name);
+                    }
+                }
+
+                long freed = 0L;
+                if (channel instanceof InPlaceShrinkChannel shrinkChannel && !options.keepArchive()) {
+                    long currentPos = shrinkChannel.position();
+                    long safeEnd = currentPos - (4L * 1024L * 1024L);
+                    if (safeEnd - lastPunchedPos >= options.holePunchChunkBytes()) {
+                        long delta = shrinkChannel.punchHole(lastPunchedPos, safeEnd);
+                        if (delta > 0) {
+                            lastPunchedPos = NtfsSparseSupport.alignDown(safeEnd);
+                        }
+                    }
+                    freed = shrinkChannel.getBytesFreed();
+                    reporter.setArchiveBytesFreedOrSkipped(freed);
+                } else if (channel instanceof SplitSeekableChannel splitChannel) {
+                    splitChannel.markSequentialCursorAndCleanup(splitChannel.position());
+                    freed = splitChannel.getBytesFreed();
+                    reporter.setArchiveBytesFreedOrSkipped(freed);
+                }
+
+                if (journal != null) {
+                    journal.bytesExtracted = reporter.getBytesExtracted();
+                }
+                ExtractionSupport.recordEntryDone(journalPath, journal, name, freed);
+                reporter.incrementEntriesDone(name, "Extracted " + name);
+            }
+        }
+    }
+}

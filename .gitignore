@@ -1,0 +1,27 @@
+# Maven & Java
+target/
+**/target/
+*.class
+*.jar
+*.war
+*.ear
+*.log
+
+# Packaging & Dist
+dist/
+*.exe
+*.msi
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+
+# OS & Temp
+.DS_Store
+Thumbs.db
+*.unbox-journal
+*.unbox-tmp
