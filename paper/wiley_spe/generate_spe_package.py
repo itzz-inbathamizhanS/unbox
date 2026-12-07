@@ -7,7 +7,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, Preformatted, PageBreak
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, Preformatted, PageBreak, KeepTogether
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -293,9 +293,9 @@ def build_pdf(spe_rows, sim_rows):
     s_h1 = ParagraphStyle("SPEH1", parent=styles["Normal"], fontName="Times-Bold", fontSize=13, leading=16, spaceBefore=12, spaceAfter=6)
     s_h2 = ParagraphStyle("SPEH2", parent=styles["Normal"], fontName="Times-Bold", fontSize=12, leading=15, spaceBefore=8, spaceAfter=4)
     s_body = ParagraphStyle("SPEBody", parent=styles["Normal"], fontName="Times-Roman", fontSize=12, leading=15, spaceAfter=6)
-    s_caption = ParagraphStyle("SPECap", parent=styles["Normal"], fontName="Times-Italic", fontSize=10.5, leading=13, spaceBefore=4, spaceAfter=10)
-    s_code = ParagraphStyle("SPECode", parent=styles["Normal"], fontName="Courier", fontSize=9.5, leading=11.5, leftIndent=14, spaceAfter=8)
-    s_ref = ParagraphStyle("SPERef", parent=styles["Normal"], fontName="Times-Roman", fontSize=10.5, leading=13, leftIndent=18, firstLineIndent=-18, spaceAfter=4)
+    s_caption = ParagraphStyle("SPECap", parent=styles["Normal"], fontName="Times-Italic", fontSize=10.5, leading=13, spaceBefore=4, spaceAfter=8)
+    s_code = ParagraphStyle("SPECode", parent=styles["Normal"], fontName="Courier", fontSize=9.5, leading=11.5, leftIndent=14, spaceAfter=6)
+    s_ref = ParagraphStyle("SPERef", parent=styles["Normal"], fontName="Times-Roman", fontSize=10.0, leading=12.0, leftIndent=18, firstLineIndent=-18, spaceAfter=2.5)
 
     story = []
 
@@ -363,9 +363,10 @@ def build_pdf(spe_rows, sim_rows):
     ))
     story.append(Paragraph(
         "This paper presents the design, implementation, and empirical evaluation of <b>Unbox</b>, an open-source Java 21 toolkit "
-        "that eliminates double-storage amplification across both remote acquisition and local extraction workflows. Unbox shares a "
-        "pure-Java core library (unbox-core) across two independent deliverables: a fast console CLI (unbox-cli) and a standalone "
-        "desktop application (unbox-desktop) featuring an embedded Spring Boot Virtual-Thread queue and Swing/FlatLaf interface.",
+        "that eliminates double-storage amplification across both remote acquisition and local extraction workflows. Aligned with "
+        "practical software systems engineering, Unbox shares a pure-Java core library (unbox-core) across two independent "
+        "deliverables: a fast console CLI (unbox-cli) and a standalone desktop application (unbox-desktop) featuring an embedded "
+        "Spring Boot Virtual-Thread queue and Swing/FlatLaf interface.",
         s_body
     ))
 
@@ -440,8 +441,10 @@ def build_pdf(spe_rows, sim_rows):
         s_body
     ))
 
-    story.append(RLImage(str(FIG_DIR / "fig1_architecture.tiff"), width=6.4*inch, height=3.68*inch))
-    story.append(Paragraph("<b>Figure 1.</b> Modular software architecture of Unbox showing compile-time code sharing across standalone CLI and Desktop deliverables.", s_caption))
+    story.append(KeepTogether([
+        RLImage(str(FIG_DIR / "fig1_architecture.tiff"), width=6.4*inch, height=3.68*inch),
+        Paragraph("<b>Figure 1.</b> Modular software architecture of Unbox showing compile-time code sharing across standalone CLI and Desktop deliverables.", s_caption),
+    ]))
 
     story.append(Paragraph("3.1 Remote Zero-Archive Streaming and Single-Pass Indexing", s_h2))
     story.append(Paragraph(
@@ -461,10 +464,6 @@ def build_pdf(spe_rows, sim_rows):
         s_body
     ))
 
-    story.append(Paragraph(
-        "Listing 1 shows the core local-header offset resolution routine (formatted in 70-character ASCII lines):",
-        s_body
-    ))
     code_listing = "\n".join([
         "static long resolveDataOffset(HttpRangeClient c, URI u,",
         "                              Map<String, String> hdrs,",
@@ -477,8 +476,11 @@ def build_pdf(spe_rows, sim_rows):
         "    return lfhOffset + 30L + nameLen + extraLen;",
         "}",
     ])
-    story.append(Preformatted(code_listing, s_code))
-    story.append(Paragraph("<b>Listing 1.</b> Single-request Local File Header data-offset calculation in ZipHandler (all lines <= 70 ASCII chars).", s_caption))
+    story.append(KeepTogether([
+        Paragraph("Listing 1 shows the core local-header offset resolution routine (formatted in 70-character ASCII lines):", s_body),
+        Preformatted(code_listing, s_code),
+        Paragraph("<b>Listing 1.</b> Single-request Local File Header data-offset calculation in ZipHandler (all lines <= 70 ASCII chars).", s_caption),
+    ]))
 
     story.append(Paragraph("3.2 Local In-Place Shrinking and Crash-Safe Journaling", s_h2))
     story.append(Paragraph(
@@ -502,6 +504,16 @@ def build_pdf(spe_rows, sim_rows):
         "To guarantee crash resilience and data integrity, ExtractionSupport stages every output file in a temporary .unbox-part "
         "file, computes CRC32 incrementally, and atomically updates .unbox-journal (via temporary file + ATOMIC_MOVE) only after "
         "checksum verification and flush succeed. Transient HTTP/5xx/429 failures trigger up to four exponential-backoff retries.",
+        s_body
+    ))
+
+    story.append(Paragraph("3.3 Development Methodology and AI Tooling Disclosure", s_h2))
+    story.append(Paragraph(
+        "In accordance with Wiley publishing integrity guidelines, we disclose that an AI coding and editorial assistant "
+        "(Google Antigravity / Gemini) was used during development to assist with Java boilerplate scaffolding, Swing/FlatLaf "
+        "layout refinement, Python benchmark charting/PDF formatting scripts, and language polishing. All architectural decisions, "
+        "experimental executions, unit test suites, live network/NTFS measurements, and scientific claims were directed, inspected, "
+        "and verified by the human author, who takes full responsibility for the accuracy and integrity of the codebase and manuscript.",
         s_body
     ))
 
@@ -551,8 +563,10 @@ def build_pdf(spe_rows, sim_rows):
     story.append(t2)
     story.append(Spacer(1, 8))
 
-    story.append(RLImage(str(FIG_DIR / "fig2_disk_amplification.tiff"), width=6.4*inch, height=3.33*inch))
-    story.append(Paragraph("<b>Figure 2.</b> Observed peak disk footprint across 256 MB comparative benchmarks and 6 real-time environment simulations.", s_caption))
+    story.append(KeepTogether([
+        RLImage(str(FIG_DIR / "fig2_disk_amplification.tiff"), width=6.4*inch, height=3.33*inch),
+        Paragraph("<b>Figure 2.</b> Observed peak disk footprint across 256 MB comparative benchmarks and 6 real-time environment simulations.", s_caption),
+    ]))
 
     story.append(Paragraph(
         "As shown in Table 2 and Figure 2, Traditional Download+Unzip on the 256 MB STORED dataset required 512.00 MB of peak "
@@ -605,8 +619,10 @@ def build_pdf(spe_rows, sim_rows):
     story.append(t3)
     story.append(Spacer(1, 8))
 
-    story.append(RLImage(str(FIG_DIR / "fig3_thread_scaling.tiff"), width=6.4*inch, height=2.93*inch))
-    story.append(Paragraph("<b>Figure 3.</b> Linear throughput scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-connection throttle.", s_caption))
+    story.append(KeepTogether([
+        RLImage(str(FIG_DIR / "fig3_thread_scaling.tiff"), width=6.4*inch, height=2.93*inch),
+        Paragraph("<b>Figure 3.</b> Linear throughput scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-connection throttle.", s_caption),
+    ]))
 
     story.append(Paragraph(
         "Under a 25 Mbps per-connection server throttle (Figure 3), aggregate throughput scaled nearly linearly from 25.0 Mbps "
@@ -618,8 +634,10 @@ def build_pdf(spe_rows, sim_rows):
         s_body
     ))
 
-    story.append(RLImage(str(FIG_DIR / "fig4_user_interfaces.tiff"), width=6.4*inch, height=4.34*inch))
-    story.append(Paragraph("<b>Figure 4.</b> Unbox standalone applications: (a) Desktop Light Mode, (b) Desktop Dark Mode, (c) Remote Entry Picker, and (d) Standalone CLI.", s_caption))
+    story.append(KeepTogether([
+        RLImage(str(FIG_DIR / "fig4_user_interfaces.tiff"), width=6.4*inch, height=4.34*inch),
+        Paragraph("<b>Figure 4.</b> Unbox standalone applications: (a) Desktop Light Mode, (b) Desktop Dark Mode, (c) Remote Entry Picker, and (d) Standalone CLI.", s_caption),
+    ]))
 
     # ---- SECTION 5: DISCUSSION ----
     story.append(Paragraph("5. Discussion and Limitations", s_h1))
