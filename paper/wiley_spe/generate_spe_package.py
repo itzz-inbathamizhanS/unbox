@@ -303,9 +303,9 @@ def build_pdf(spe_rows, sim_rows):
     story.append(Paragraph("Unbox: A Zero-Overhead Streaming Download Extractor and In-Place Archive Unpacker", s_title))
     story.append(Paragraph("<b>Short Running Title:</b> Unbox: Zero-Overhead Streaming and In-Place Archive Extraction", s_meta))
     story.append(Paragraph("<b>Author:</b> Inbathamizhan S<super>1</super>*", s_meta))
-    story.append(Paragraph("<b>Affiliation:</b> <super>1</super>Independent Software Systems Researcher, India", s_meta))
-    story.append(Paragraph("<b>ORCID:</b> https://orcid.org/[add-your-orcid-id]", s_meta))
-    story.append(Paragraph("<b>Corresponding Author:</b> Inbathamizhan S | Email: tamil9787352193@gmail.com | Address: [Street, City, State, PIN, India] | Phone: [+91-XXXXXXXXXX]", s_meta))
+    story.append(Paragraph("<b>Affiliation:</b> <super>1</super>Department of Computer Science and Engineering, Kalasalingam Academy of Research and Education, Virudhunagar, Tamil Nadu, India", s_meta))
+    story.append(Paragraph("<b>ORCID:</b> https://orcid.org/0009-0008-3813-4772", s_meta))
+    story.append(Paragraph("<b>Corresponding Author:</b> Inbathamizhan S | Email: itzz.inba05@gmail.com | Virudhunagar, Tamil Nadu, India", s_meta))
     story.append(Spacer(1, 8))
 
     story.append(Paragraph("Statements and Declarations", s_h2))
@@ -719,7 +719,11 @@ Thank you for your time and consideration.
 
 Sincerely,
 Inbathamizhan S
-Email: tamil9787352193@gmail.com
+Department of Computer Science and Engineering
+Kalasalingam Academy of Research and Education
+Virudhunagar, Tamil Nadu, India
+Email: itzz.inba05@gmail.com
+ORCID: https://orcid.org/0009-0008-3813-4772
 GitHub: https://github.com/itzz-inbathamizhanS/unbox
 """
     (SPE_DIR / "Cover_Letter_SPE.txt").write_text(cover_letter, encoding="utf-8")
@@ -734,8 +738,8 @@ Submit at: **https://authors.wiley.com/journal/SPE**
 - [x] **Cover Letter:** `paper/wiley_spe/Cover_Letter_SPE.txt`
 - [x] **High-DPI Figures (for Revision Stage):** `paper/wiley_spe/figures/fig1_architecture.tiff` (600 DPI), `fig2_disk_amplification.tiff` (600 DPI), `fig3_thread_scaling.tiff` (600 DPI), `fig4_user_interfaces.tiff` (300 DPI).
 
-## 2. Two Quick Steps You Must Complete Before Clicking Submit
-1. **Register a free ORCID ID** at https://orcid.org and replace `[add-your-orcid-id]`, `[Street, City, State, PIN, India]`, and `[+91-XXXXXXXXXX]` in the manuscript/portal.
+## 2. Quick Steps Before Clicking Submit
+1. **Author Metadata Complete:** `Inbathamizhan S`, `Department of Computer Science and Engineering, Kalasalingam Academy of Research and Education, Virudhunagar, Tamil Nadu, India`, `itzz.inba05@gmail.com`, and `https://orcid.org/0009-0008-3813-4772` are embedded cleanly on the Title Page and Cover Letter.
 2. **Download & fill the mandatory SPE Topic & Scope Form:**
    - Download from Wiley's Author Guidelines: `SPE_Submission_Topic_and_Scope_Form_v3-1795422718570.docx`
    - Upload it using the file designation **"Submission Topic and Scope Form"** (mandatory for peer review!).

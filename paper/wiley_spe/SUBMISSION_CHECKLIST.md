@@ -8,8 +8,8 @@ Submit at: **https://authors.wiley.com/journal/SPE**
 - [x] **Cover Letter:** `paper/wiley_spe/Cover_Letter_SPE.txt`
 - [x] **High-DPI Figures (for Revision Stage):** `paper/wiley_spe/figures/fig1_architecture.tiff` (600 DPI), `fig2_disk_amplification.tiff` (600 DPI), `fig3_thread_scaling.tiff` (600 DPI), `fig4_user_interfaces.tiff` (300 DPI).
 
-## 2. Two Quick Steps You Must Complete Before Clicking Submit
-1. **Register a free ORCID ID** at https://orcid.org and replace `[add-your-orcid-id]`, `[Street, City, State, PIN, India]`, and `[+91-XXXXXXXXXX]` in the manuscript/portal.
+## 2. Quick Steps Before Clicking Submit
+1. **Author Metadata Complete:** `Inbathamizhan S`, `Department of Computer Science and Engineering, Kalasalingam Academy of Research and Education, Virudhunagar, Tamil Nadu, India`, `itzz.inba05@gmail.com`, and `https://orcid.org/0009-0008-3813-4772` are embedded cleanly on the Title Page and Cover Letter.
 2. **Download & fill the mandatory SPE Topic & Scope Form:**
    - Download from Wiley's Author Guidelines: `SPE_Submission_Topic_and_Scope_Form_v3-1795422718570.docx`
    - Upload it using the file designation **"Submission Topic and Scope Form"** (mandatory for peer review!).
