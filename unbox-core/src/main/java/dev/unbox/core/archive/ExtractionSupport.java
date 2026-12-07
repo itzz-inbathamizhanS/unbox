@@ -11,9 +11,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.CRC32;
 
 /**
  * Shared copy, filter, progress throttling, and journal-save utilities across archive handlers.
@@ -65,29 +67,67 @@ final class ExtractionSupport {
             ProgressReporter reporter,
             String entryName
     ) throws IOException {
+        return copyStreamVerified(in, target, -1L, control, chunkCallback, reporter, entryName);
+    }
+
+    /**
+     * Streams entry bytes into a temporary .unbox-part file, verifies CRC32 if provided (>= 0),
+     * and atomically promotes to target only after verification succeeds.
+     */
+    static long copyStreamVerified(
+            InputStream in,
+            Path target,
+            long expectedCrc32,
+            JobControl control,
+            ByteProgressCallback chunkCallback,
+            ProgressReporter reporter,
+            String entryName
+    ) throws IOException {
         if (target.getParent() != null) {
             Files.createDirectories(target.getParent());
         }
+        Path part = target.resolveSibling(target.getFileName() + ".unbox-part");
         byte[] buffer = new byte[BUFFER_SIZE];
         long entryBytes = 0;
-        try (OutputStream out = Files.newOutputStream(target)) {
-            int n;
-            while ((n = in.read(buffer)) != -1) {
-                if (control != null) {
-                    control.checkpoint();
+        CRC32 crc = expectedCrc32 >= 0 ? new CRC32() : null;
+        boolean completed = false;
+        try {
+            try (OutputStream out = Files.newOutputStream(part)) {
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    if (control != null) {
+                        control.checkpoint();
+                    }
+                    out.write(buffer, 0, n);
+                    if (crc != null) {
+                        crc.update(buffer, 0, n);
+                    }
+                    entryBytes += n;
+                    if (chunkCallback != null) {
+                        chunkCallback.onChunk(entryBytes);
+                    }
+                    if (reporter != null) {
+                        reporter.addBytes(n, entryName);
+                    }
                 }
-                out.write(buffer, 0, n);
-                entryBytes += n;
-                if (chunkCallback != null) {
-                    chunkCallback.onChunk(entryBytes);
-                }
-                if (reporter != null) {
-                    reporter.addBytes(n, entryName);
+                out.flush();
+            }
+            if (crc != null && (crc.getValue() & 0xFFFFFFFFL) != (expectedCrc32 & 0xFFFFFFFFL)) {
+                throw new IOException(String.format(
+                        "CRC32 integrity check failed for '%s': expected %08x, got %08x",
+                        entryName, expectedCrc32 & 0xFFFFFFFFL, crc.getValue() & 0xFFFFFFFFL));
+            }
+            Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
+            completed = true;
+            return entryBytes;
+        } finally {
+            if (!completed) {
+                try {
+                    Files.deleteIfExists(part);
+                } catch (IOException ignored) {
                 }
             }
-            out.flush();
         }
-        return entryBytes;
     }
 
     static void recordEntryDone(Path journalPath, UnboxJournal journal, String entryName, long bytesFreed) throws IOException {
@@ -96,7 +136,21 @@ final class ExtractionSupport {
         }
         synchronized (journal) {
             journal.completedEntries.add(entryName);
+            journal.completedChunks.remove(entryName);
             journal.archiveBytesFreed = bytesFreed;
+            JournalStore.saveAtomic(journalPath, journal);
+        }
+    }
+
+    static void recordChunkDone(Path journalPath, UnboxJournal journal, String entryName, int chunkIndex, long bytesExtracted) throws IOException {
+        if (journal == null || journalPath == null) {
+            return;
+        }
+        synchronized (journal) {
+            journal.completedChunks
+                    .computeIfAbsent(entryName, k -> new java.util.LinkedHashSet<>())
+                    .add(chunkIndex);
+            journal.bytesExtracted = bytesExtracted;
             JournalStore.saveAtomic(journalPath, journal);
         }
     }

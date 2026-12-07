@@ -55,6 +55,8 @@ public final class PreflightAnalyzer {
         long extraNeeded;
         boolean feasible;
 
+        boolean sparseCapable = NtfsSparseSupport.isSparseSupported(archivePath);
+
         if (keepArchive) {
             strategy = PreflightReport.ShrinkStrategy.KEEP_ORIGINAL;
             extraNeeded = estimatedOutput + SAFETY_BUFFER_BYTES;
@@ -67,16 +69,16 @@ public final class PreflightAnalyzer {
             strategy = PreflightReport.ShrinkStrategy.REVERSE_TRUNCATE;
             extraNeeded = Math.max(0L, estimatedOutput - archiveSizeBytes) + SAFETY_BUFFER_BYTES;
             feasible = freeSpace >= extraNeeded;
-            if (largest > freeSpace && !NtfsSparseSupport.isWindows()) {
+            if (largest > freeSpace && !sparseCapable) {
                 warnings.add("Largest file inside ZIP (" + UnboxUtils.formatBytes(largest)
-                        + ") exceeds current free space and mid-file sparse punching is Windows-only.");
+                        + ") exceeds current free space and sparse hole-punching is not supported on this filesystem.");
             }
         } else {
             strategy = PreflightReport.ShrinkStrategy.NTFS_SPARSE_HOLE_PUNCH;
             extraNeeded = Math.max(0L, estimatedOutput - archiveSizeBytes) + SAFETY_BUFFER_BYTES;
-            if (!NtfsSparseSupport.isWindows()) {
+            if (!sparseCapable) {
                 extraNeeded = estimatedOutput + SAFETY_BUFFER_BYTES;
-                warnings.add("NTFS sparse hole-punching is Windows-specific; full output free space recommended.");
+                warnings.add("Sparse hole-punching requires NTFS/ReFS (Windows) or ext4/xfs/btrfs (Linux); full output free space required on this drive.");
             }
             feasible = freeSpace >= extraNeeded;
         }

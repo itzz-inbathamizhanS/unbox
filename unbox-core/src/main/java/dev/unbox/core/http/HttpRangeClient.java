@@ -83,6 +83,10 @@ public class HttpRangeClient {
         if (length <= 0) {
             return new byte[0];
         }
+        return withRetry(() -> readRangeOnce(uri, headers, start, length));
+    }
+
+    private byte[] readRangeOnce(URI uri, Map<String, String> headers, long start, int length) throws IOException, InterruptedException {
         long end = start + length - 1;
         HttpRequest.Builder req = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(30))
@@ -93,12 +97,14 @@ public class HttpRangeClient {
         HttpResponse<InputStream> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofInputStream());
         try (InputStream in = resp.body()) {
             if (resp.statusCode() == 200 && start > 0) {
-                throw new IOException("Server ignored HTTP Range request (returned 200 OK for bytes " + start + "-" + end + ")");
+                throw new NonRetryableHttpException("Server ignored HTTP Range request (returned 200 OK for bytes " + start + "-" + end + ")");
+            }
+            if (resp.statusCode() == 401 || resp.statusCode() == 403 || resp.statusCode() == 404 || resp.statusCode() == 416) {
+                throw new NonRetryableHttpException("HTTP range read failed (" + resp.statusCode() + ") for bytes " + start + "-" + end);
             }
             if (resp.statusCode() != 206 && resp.statusCode() != 200) {
-                throw new IOException("HTTP range read failed (" + resp.statusCode() + ") for bytes " + start + "-" + end);
+                throw new IOException("Transient HTTP range status (" + resp.statusCode() + ") for bytes " + start + "-" + end);
             }
-            // Strictly cap read to requested length so a 200 OK can never buffer gigabytes into RAM
             byte[] buf = new byte[length];
             int offset = 0;
             while (offset < length) {
@@ -122,9 +128,14 @@ public class HttpRangeClient {
     }
 
     /**
-     * Opens a continuous HTTP stream over [startOffset, endOffsetInclusive] (or to EOF when length <= 0).
+     * Opens a continuous HTTP stream over [startOffset, endOffsetInclusive] (or to EOF when length <= 0),
+     * retrying transient network/5xx/429 failures with exponential backoff.
      */
     public InputStream openStreamRange(URI uri, Map<String, String> headers, long startOffset, long length) throws IOException, InterruptedException {
+        return withRetry(() -> openStreamRangeOnce(uri, headers, startOffset, length));
+    }
+
+    private InputStream openStreamRangeOnce(URI uri, Map<String, String> headers, long startOffset, long length) throws IOException, InterruptedException {
         HttpRequest.Builder req = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(60))
                 .GET();
@@ -139,15 +150,52 @@ public class HttpRangeClient {
         applyHeaders(req, headers);
 
         HttpResponse<InputStream> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofInputStream());
-        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+        int code = resp.statusCode();
+        if (code == 401 || code == 403 || code == 404 || code == 416) {
             resp.body().close();
-            throw new IOException("HTTP stream request failed with status " + resp.statusCode() + " for " + uri);
+            throw new NonRetryableHttpException("HTTP stream request failed with status " + code + " for " + uri);
         }
-        if (startOffset > 0 && resp.statusCode() == 200) {
+        if (code < 200 || code >= 300) {
             resp.body().close();
-            throw new IOException("Server ignored HTTP Range request (returned 200 OK)");
+            throw new IOException("Transient HTTP stream status " + code + " for " + uri);
+        }
+        if (startOffset > 0 && code == 200) {
+            resp.body().close();
+            throw new NonRetryableHttpException("Server ignored HTTP Range request (returned 200 OK)");
         }
         return resp.body();
+    }
+
+    @FunctionalInterface
+    private interface RetryableOp<T> {
+        T execute() throws IOException, InterruptedException;
+    }
+
+    private static <T> T withRetry(RetryableOp<T> op) throws IOException, InterruptedException {
+        int maxAttempts = 4;
+        long backoffMs = 500L;
+        for (int attempt = 1; ; attempt++) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Aborted");
+            }
+            try {
+                return op.execute();
+            } catch (NonRetryableHttpException nre) {
+                throw nre;
+            } catch (IOException ex) {
+                if (attempt >= maxAttempts || Thread.currentThread().isInterrupted()) {
+                    throw ex;
+                }
+                Thread.sleep(backoffMs);
+                backoffMs *= 2;
+            }
+        }
+    }
+
+    private static final class NonRetryableHttpException extends IOException {
+        NonRetryableHttpException(String message) {
+            super(message);
+        }
     }
 
     private static void applyHeaders(HttpRequest.Builder builder, Map<String, String> headers) {

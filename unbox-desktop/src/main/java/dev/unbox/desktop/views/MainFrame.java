@@ -69,14 +69,39 @@ public class MainFrame extends JFrame {
     private JLabel emptyQueueLabel;
     private JButton checkBtn;
     private JButton previewBtn;
+    private final Map<String, String> customHeaders = new LinkedHashMap<>();
 
     public MainFrame(UnboxJobService jobService) {
+        this(jobService, () -> System.exit(0));
+    }
+
+    public MainFrame(UnboxJobService jobService, Runnable onShutdown) {
         this.jobService = jobService;
         setTitle("Unbox — Zero-Overhead Archive Extractor");
-        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        setSize(940, 680);
-        setMinimumSize(new Dimension(780, 560));
+        setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        setSize(960, 700);
+        setMinimumSize(new Dimension(800, 560));
         setLocationRelativeTo(null);
+
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                if (jobService.hasActiveJobs()) {
+                    int ans = JOptionPane.showConfirmDialog(
+                            MainFrame.this,
+                            "An extraction or download is currently running.\nStop safely (progress is saved in .unbox-journal for resume) and exit?",
+                            "Confirm Exit",
+                            JOptionPane.YES_NO_OPTION
+                    );
+                    if (ans != JOptionPane.YES_OPTION) {
+                        return;
+                    }
+                    jobService.cancelAllAndShutdown();
+                }
+                dispose();
+                onShutdown.run();
+            }
+        });
 
         buildUi();
         refreshDiskSpaceBadge();
@@ -96,6 +121,8 @@ public class MainFrame extends JFrame {
         JPanel root = new JPanel(new BorderLayout(14, 14));
         root.setBackground(UnboxTheme.bg());
         root.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
+        installDropTarget(root);
+        installDropTarget(sourceField);
 
         root.add(buildHeader(), BorderLayout.NORTH);
 
@@ -208,6 +235,9 @@ public class MainFrame extends JFrame {
         optsRow.add(passwordField);
         optsRow.add(new JLabel("Threads:"));
         optsRow.add(threadsSpinner);
+        JButton headersBtn = UnboxTheme.secondaryButton("HTTP Headers");
+        headersBtn.addActionListener(e -> editHeadersDialog());
+        optsRow.add(headersBtn);
         keepArchiveCheck.setOpaque(false);
         optsRow.add(keepArchiveCheck);
         card.add(optsRow, g);
@@ -563,10 +593,34 @@ public class MainFrame extends JFrame {
         return UnboxOptions.builder(outDir)
                 .password(new String(passwordField.getPassword()))
                 .threads((Integer) threadsSpinner.getValue())
+                .headers(customHeaders)
                 .selectedEntries(selected)
                 .confirmShrinkInPlace(confirmShrink)
                 .keepArchive(keep)
                 .build();
+    }
+
+    private void editHeadersDialog() {
+        javax.swing.JTextArea area = new javax.swing.JTextArea(6, 38);
+        StringBuilder sb = new StringBuilder();
+        customHeaders.forEach((k, v) -> sb.append(k).append(": ").append(v).append("\n"));
+        area.setText(sb.toString());
+        int ans = JOptionPane.showConfirmDialog(
+                this,
+                new JScrollPane(area),
+                "Custom HTTP Headers (one 'Name: Value' per line)",
+                JOptionPane.OK_CANCEL_OPTION,
+                JOptionPane.PLAIN_MESSAGE
+        );
+        if (ans == JOptionPane.OK_OPTION) {
+            customHeaders.clear();
+            for (String line : area.getText().split("\\R")) {
+                int idx = line.indexOf(':');
+                if (idx > 0) {
+                    customHeaders.put(line.substring(0, idx).trim(), line.substring(idx + 1).trim());
+                }
+            }
+        }
     }
 
     private void chooseSourceFile() {
@@ -612,7 +666,7 @@ public class MainFrame extends JFrame {
         }
     }
 
-    private void installDropTarget(JPanel target) {
+    private void installDropTarget(java.awt.Component target) {
         new DropTarget(target, new java.awt.dnd.DropTargetAdapter() {
             @Override
             @SuppressWarnings("unchecked")

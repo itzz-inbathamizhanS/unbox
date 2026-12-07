@@ -26,17 +26,20 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.CRC32;
 import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
 import java.util.zip.ZipEntry;
@@ -96,7 +99,8 @@ final class ZipHandler {
             int method,
             boolean directory,
             boolean encrypted,
-            long localHeaderOffset
+            long localHeaderOffset,
+            long crc32
     ) {
     }
 
@@ -129,7 +133,8 @@ final class ZipHandler {
                         e.getMethod(),
                         e.isDirectory(),
                         e.getGeneralPurposeBit().usesEncryption(),
-                        e.getLocalHeaderOffset()
+                        e.getLocalHeaderOffset(),
+                        e.getCrc()
                 ));
             }
         }
@@ -268,14 +273,14 @@ final class ZipHandler {
         if (plan.method() == ZipEntry.STORED) {
             try (InputStream raw = client.openStreamRange(uri, options.headers(), dataOffset, plan.compressedSize());
                  Closeable reg = control != null ? control.registerStream(raw) : () -> {}) {
-                ExtractionSupport.copyStream(raw, target, control, null, reporter, plan.name());
+                ExtractionSupport.copyStreamVerified(raw, target, plan.crc32(), control, null, reporter, plan.name());
             }
         } else if (plan.method() == ZipEntry.DEFLATED) {
             Inflater inflater = new Inflater(true);
             try (InputStream raw = client.openStreamRange(uri, options.headers(), dataOffset, plan.compressedSize());
                  Closeable reg = control != null ? control.registerStream(raw) : () -> {};
                  InputStream inf = new InflaterInputStream(new BufferedInputStream(raw, 256 * 1024), inflater, 256 * 1024)) {
-                ExtractionSupport.copyStream(inf, target, control, null, reporter, plan.name());
+                ExtractionSupport.copyStreamVerified(inf, target, plan.crc32(), control, null, reporter, plan.name());
             } finally {
                 inflater.end();
             }
@@ -285,7 +290,7 @@ final class ZipHandler {
                  ZipFile zf = ZipFile.builder().setSeekableByteChannel(ch).setIgnoreLocalFileHeader(true).get();
                  InputStream in = zf.getInputStream(zf.getEntry(plan.name()));
                  Closeable reg = control != null ? control.registerStream(in) : () -> {}) {
-                ExtractionSupport.copyStream(in, target, control, null, reporter, plan.name());
+                ExtractionSupport.copyStreamVerified(in, target, plan.crc32(), control, null, reporter, plan.name());
             }
         }
 
@@ -315,35 +320,57 @@ final class ZipHandler {
         if (target.getParent() != null) Files.createDirectories(target.getParent());
 
         long totalLen = plan.compressedSize();
-        long chunkSize = Math.max(16L * 1024L * 1024L, (totalLen + threads - 1) / threads);
+        long chunkSize = 16L * 1024L * 1024L; // Fixed 16 MB chunks allow exact byte-level resume across pauses/drops
         List<long[]> ranges = new ArrayList<>();
         for (long off = 0; off < totalLen; off += chunkSize) {
             ranges.add(new long[]{off, Math.min(chunkSize, totalLen - off)});
         }
 
+        Path partPath = target.resolveSibling(target.getFileName() + ".unbox-part");
+        Set<Integer> doneChunks = journal != null && journal.completedChunks != null
+                ? Set.copyOf(journal.completedChunks.getOrDefault(plan.name(), Set.of()))
+                : Set.of();
+        boolean resumingPart = options.resume() && Files.exists(partPath) && !doneChunks.isEmpty();
+
         reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
-        try (FileChannel outChannel = FileChannel.open(target,
-                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+        try (FileChannel outChannel = resumingPart
+                ? FileChannel.open(partPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+                : FileChannel.open(partPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
              ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var semaphore = new java.util.concurrent.Semaphore(threads);
             List<Future<?>> chunkFutures = new ArrayList<>();
-            for (long[] r : ranges) {
-                long relOffset = r[0];
-                long len = r[1];
+            for (int i = 0; i < ranges.size(); i++) {
+                final int chunkIdx = i;
+                long relOffset = ranges.get(i)[0];
+                long len = ranges.get(i)[1];
+                if (resumingPart && doneChunks.contains(chunkIdx)) {
+                    reporter.addBytes(len, plan.name());
+                    continue;
+                }
                 chunkFutures.add(pool.submit(() -> {
+                    semaphore.acquire();
                     try (Closeable threadReg = control != null ? control.registerThread() : () -> {};
                          InputStream raw = client.openStreamRange(uri, options.headers(), dataOffset + relOffset, len);
                          Closeable streamReg = control != null ? control.registerStream(raw) : () -> {}) {
                         byte[] buf = new byte[256 * 1024];
                         long pos = relOffset;
+                        long remaining = len;
                         int n;
-                        while ((n = raw.read(buf)) != -1) {
+                        while (remaining > 0 && (n = raw.read(buf, 0, (int) Math.min(buf.length, remaining))) != -1) {
                             if (control != null) control.checkpoint();
                             ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
                             while (bb.hasRemaining()) {
                                 pos += outChannel.write(bb, pos);
                             }
+                            remaining -= n;
                             reporter.addBytes(n, plan.name());
                         }
+                        if (remaining != 0) {
+                            throw new IOException("Truncated chunk " + chunkIdx + " for " + plan.name());
+                        }
+                        ExtractionSupport.recordChunkDone(journalPath, journal, plan.name(), chunkIdx, reporter.getBytesExtracted());
+                    } finally {
+                        semaphore.release();
                     }
                     return null;
                 }));
@@ -368,12 +395,37 @@ final class ZipHandler {
             outChannel.force(false);
         }
 
+        if (plan.crc32() >= 0) {
+            reporter.setPhase(ProgressSnapshot.Phase.VERIFYING);
+            reporter.emitNow(plan.name(), "Verifying CRC32 for " + plan.name() + "...");
+            verifyFileCrc32(partPath, plan.crc32(), plan.name(), control);
+        }
+        Files.move(partPath, target, StandardCopyOption.REPLACE_EXISTING);
+
         reporter.setArchiveBytesFreedOrSkipped(archiveSize);
         if (journal != null) {
             journal.bytesExtracted = reporter.getBytesExtracted();
         }
         ExtractionSupport.recordEntryDone(journalPath, journal, plan.name(), archiveSize);
-        reporter.incrementEntriesDone(plan.name(), "Streamed " + plan.name());
+        reporter.incrementEntriesDone(plan.name(), "Streamed & verified " + plan.name());
+    }
+
+    private static void verifyFileCrc32(Path file, long expectedCrc32, String entryName, JobControl control) throws IOException {
+        CRC32 crc = new CRC32();
+        byte[] buf = new byte[1024 * 1024];
+        try (InputStream in = Files.newInputStream(file)) {
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                if (control != null) control.checkpoint();
+                crc.update(buf, 0, n);
+            }
+        }
+        if ((crc.getValue() & 0xFFFFFFFFL) != (expectedCrc32 & 0xFFFFFFFFL)) {
+            Files.deleteIfExists(file);
+            throw new IOException(String.format(
+                    "CRC32 integrity check failed for '%s': expected %08x, got %08x",
+                    entryName, expectedCrc32 & 0xFFFFFFFFL, crc.getValue() & 0xFFFFFFFFL));
+        }
     }
 
     static void extractRemoteSequential(
@@ -403,7 +455,7 @@ final class ZipHandler {
                     Files.createDirectories(target);
                 } else {
                     reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
-                    ExtractionSupport.copyStream(zin, target, control, null, reporter, name);
+                    ExtractionSupport.copyStreamVerified(zin, target, entry.getCrc(), control, null, reporter, name);
                 }
                 long saved = archiveSize > 0 ? archiveSize : reporter.getBytesExtracted();
                 reporter.setArchiveBytesFreedOrSkipped(saved);
@@ -476,9 +528,10 @@ final class ZipHandler {
                     final long[] punchedEnd = {entryDataStart};
 
                     try (InputStream in = zipFile.getInputStream(entry)) {
-                        ExtractionSupport.copyStream(
+                        ExtractionSupport.copyStreamVerified(
                                 in,
                                 target,
+                                entry.getCrc(),
                                 control,
                                 written -> {
                                     // Mid-file NTFS sparse hole punch for huge single entries when low on free space

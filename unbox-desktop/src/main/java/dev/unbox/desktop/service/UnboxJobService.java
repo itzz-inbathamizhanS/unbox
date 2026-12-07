@@ -202,6 +202,27 @@ public class UnboxJobService {
         notifyChanged();
     }
 
+    public boolean hasActiveJobs() {
+        return jobs.stream().anyMatch(j -> {
+            ProgressSnapshot.Phase ph = j.progress.phase();
+            return ph != ProgressSnapshot.Phase.COMPLETED
+                    && ph != ProgressSnapshot.Phase.FAILED
+                    && ph != ProgressSnapshot.Phase.CANCELLED;
+        });
+    }
+
+    public void cancelAllAndShutdown() {
+        for (UnboxJob job : jobs) {
+            ProgressSnapshot.Phase ph = job.progress.phase();
+            if (ph != ProgressSnapshot.Phase.COMPLETED
+                    && ph != ProgressSnapshot.Phase.FAILED
+                    && ph != ProgressSnapshot.Phase.CANCELLED) {
+                cancel(job);
+            }
+        }
+        executor.shutdownNow();
+    }
+
     @PreDestroy
     public void shutdown() {
         executor.shutdownNow();

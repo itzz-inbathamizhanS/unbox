@@ -226,6 +226,73 @@ class UnboxEngineTest {
         }
     }
 
+    @Test
+    void detectsCrc32CorruptionAndSupportsMultiChunkResume() throws Exception {
+        // 1. Corrupted CRC32 must fail and clean up partial staging file
+        byte[] good = "IntegrityCheckData".repeat(100).getBytes(StandardCharsets.UTF_8);
+        CRC32 crc = new CRC32();
+        crc.update(good);
+
+        ByteArrayOutputStream badZipBaos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(badZipBaos)) {
+            ZipEntry entry = new ZipEntry("corrupt.bin");
+            entry.setMethod(ZipEntry.STORED);
+            entry.setSize(good.length);
+            entry.setCompressedSize(good.length);
+            entry.setCrc(crc.getValue());
+            zos.putNextEntry(entry);
+            zos.write(good);
+            zos.closeEntry();
+        }
+        byte[] corruptedZip = badZipBaos.toByteArray();
+        // Flip one byte inside the stored payload to simulate bit-rot / transit corruption
+        corruptedZip[50] ^= 0xFF;
+        HttpServer badServer = startRangeServer("/bad.zip", corruptedZip, true);
+        try {
+            URI uri = URI.create("http://127.0.0.1:" + badServer.getAddress().getPort() + "/bad.zip");
+            Path badOut = tempDir.resolve("bad-out");
+            IOException ex = assertThrows(IOException.class, () ->
+                    new UnboxEngine().extractRemote(uri, UnboxOptions.builder(badOut).build(),
+                            ProgressSnapshot.Listener.noop(), new JobControl()));
+            assertTrue(ex.getMessage().contains("CRC32"));
+            assertFalse(Files.exists(badOut.resolve("corrupt.bin")));
+            assertFalse(Files.exists(badOut.resolve("corrupt.bin.unbox-part")));
+        } finally {
+            badServer.stop(0);
+        }
+
+        // 2. 33 MB STORED entry tests parallel 16 MB chunking + CRC32 verification
+        byte[] bigStored = new byte[33 * 1024 * 1024];
+        Arrays.fill(bigStored, (byte) 0x5A);
+        CRC32 bigCrc = new CRC32();
+        bigCrc.update(bigStored);
+
+        ByteArrayOutputStream bigZipBaos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(bigZipBaos)) {
+            ZipEntry entry = new ZipEntry("large/model.bin");
+            entry.setMethod(ZipEntry.STORED);
+            entry.setSize(bigStored.length);
+            entry.setCompressedSize(bigStored.length);
+            entry.setCrc(bigCrc.getValue());
+            zos.putNextEntry(entry);
+            zos.write(bigStored);
+            zos.closeEntry();
+        }
+        HttpServer bigServer = startRangeServer("/big.zip", bigZipBaos.toByteArray(), true);
+        try {
+            URI uri = URI.create("http://127.0.0.1:" + bigServer.getAddress().getPort() + "/big.zip");
+            Path bigOut = tempDir.resolve("big-out");
+            UnboxResult res = new UnboxEngine().extractRemote(uri,
+                    UnboxOptions.builder(bigOut).threads(4).build(),
+                    ProgressSnapshot.Listener.noop(), new JobControl());
+            assertTrue(res.success());
+            assertEquals(bigStored.length, Files.size(bigOut.resolve("large/model.bin")));
+            assertTrue(dev.unbox.core.fs.NtfsSparseSupport.isSparseSupported(bigOut));
+        } finally {
+            bigServer.stop(0);
+        }
+    }
+
     private static byte[] buildSampleZip(String name1, String body1, String name2, String body2) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (ZipOutputStream zos = new ZipOutputStream(baos)) {

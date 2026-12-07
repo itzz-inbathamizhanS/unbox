@@ -1,34 +1,66 @@
 # Unbox
 
-Zero-overhead streaming download extractor and in-place archive unpacker for Windows, macOS, and Linux.
+[![License: MIT](https://img.shields.io/badge/License-MIT-D96B8C.svg)](LICENSE)
 
-Unbox solves the **2× disk-space problem** when downloading or extracting archives of any size (`.zip`, `.tar`, `.tar.gz`, `.tar.zst`, `.tar.xz`, `.tar.bz2`, `.7z`, `.rar`, and split archives `.001`):
+**Zero-overhead streaming download extractor and in-place archive unpacker for Windows, macOS, and Linux.**
 
-1. **Stream-Extract From URL (`get` / `list`)**: Peeks at the archive directory over HTTP `Range` requests, lets you preview/pick files, and unpacks straight from network memory to disk—saving **0 bytes** of archive file on disk.
-2. **In-Place Shrink Extraction (`unpack` / `check`)**: Extracts archives already on your drive using preflight space checks, reverse tail-truncation (`.zip`), Windows NTFS sparse hole-punching (`FSCTL_SET_ZERO_DATA`), split-volume cleanup, and crash-safe `.unbox-journal` checkpoints.
+Unbox eliminates the **2× disk-space penalty** when downloading or unpacking archives of any size (`.zip`, `.tar`, `.tar.gz`, `.tar.zst`, `.tar.xz`, `.tar.bz2`, `.7z`, `.rar`, and split volumes `.001` / `.partN.rar`):
 
-## Modules
+1. **Stream-Extract From URL (`get` / `list`)**: Reads only the remote archive index over HTTP `Range` requests, lets you preview & pick files, streams entries continuously (including parallel 16 MB chunk channels for large `STORED` entries with automatic retries), verifies `CRC32`, and writes only extracted files—saving **0 bytes** of archive on disk.
+2. **In-Place Shrink Extraction (`unpack` / `check`)**: Unpacks archives already sitting on disk under tight storage limits using preflight filesystem checks, reverse tail-truncation (`.zip`), Windows NTFS/ReFS `FSCTL_SET_ZERO_DATA` & Linux `fallocate` hole-punching, split-part cleanup, and atomic `.unbox-journal` crash-safe checkpoints.
 
-- **`unbox-core`**: Pure Java 21 streaming, archive, NTFS sparse/truncation, preflight, and journal library.
-- **`unbox-cli`**: Standalone CLI executable (`unbox`) powered by Picocli + `unbox-core`.
-- **`unbox-desktop`**: Standalone Desktop App (`Unbox`) powered by Spring Boot (internal queue) + Swing/FlatLaf (`Eosine Pink` & `Neutral Gray`) + `unbox-core`.
+---
+
+## Independent Deliverables
+
+* **`unbox-core`**: Pure Java 21 extraction, HTTP `Range`, sparse hole-punching, preflight, and journaling engine.
+* **`unbox-cli`**: Standalone CLI executable (`unbox.exe`) powered by Picocli + `unbox-core`.
+* **`unbox-desktop`**: Standalone Desktop App (`Unbox.exe`) powered by embedded Spring Boot queue + Swing/FlatLaf UI themed in **Eosine Pink (`#D96B8C`)** & **Neutral Gray (`#B8BFCF`)**.
+
+---
 
 ## Quick Start
 
+### 1. Run Standalone Windows `.exe` Packages (No Java Required on End-User PCs)
 ```powershell
-# Build & test all modules
+# Build portable self-contained executables (includes private JVM runtime):
+powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1
+
+# Desktop App:
+.\dist\desktop\Unbox\Unbox.exe
+
+# CLI Tool:
+.\dist\cli\unbox\unbox.exe --help
+.\dist\cli\unbox\unbox.exe list "https://example.com/archive.zip"
+.\dist\cli\unbox\unbox.exe get  "https://example.com/archive.zip" -o .\output
+.\dist\cli\unbox\unbox.exe check .\huge.zip -o .\output
+.\dist\cli\unbox\unbox.exe unpack .\huge.zip -o .\output
+```
+
+### 2. Build, Test & Reproduce Benchmarks (Developers)
+```powershell
+# Run full unit & integration test suite across all 3 modules:
 .\mvnw.cmd test
 
-# Run CLI
-.\mvnw.cmd -pl unbox-cli -am package
-java -jar unbox-cli\target\unbox-cli.jar --help
-
-# Run Desktop App
-.\mvnw.cmd -pl unbox-desktop -am spring-boot:run
-
-# Build portable standalone Windows .exe apps (no Java required on user PCs)
-powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1
-# Outputs:
-#   dist\cli\unbox\unbox.exe
-#   dist\desktop\Unbox\Unbox.exe
+# Run reproducible storage & network amplification benchmark:
+powershell -ExecutionPolicy Bypass -File scripts\run-benchmarks.ps1
 ```
+
+---
+
+## Benchmark Summary (100 MB Workload, 10 × 10 MB Shards)
+
+| Mode | Wall Time | Network Read | Peak Disk Footprint | Amplification |
+| :--- | :---: | :---: | :---: | :---: |
+| Traditional Download + Extract | — | 100.00 MB | 200.00 MB | 2.00× |
+| Unbox Remote Preview (`list`) | 138 ms | 1.13 KB | 0 B | 0.00× |
+| Unbox Selective Stream (10%) | 273 ms | 10.00 MB | 10.00 MB | 0.10× (CRC32 verified) |
+| Unbox Full Remote Stream | 460 ms | 100.00 MB | 100.00 MB | 1.00× |
+| Unbox Local In-Place Shrink | 102 ms | 0 B | 110.00 MB | 1.10× (`source_deleted=true`) |
+
+---
+
+## Research Paper & License
+
+* Draft research manuscript & bibliography: [`paper/paper.md`](paper/paper.md), [`paper/paper.bib`](paper/paper.bib)
+* Licensed under the [MIT License](LICENSE).

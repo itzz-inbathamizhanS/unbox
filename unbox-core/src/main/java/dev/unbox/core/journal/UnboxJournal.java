@@ -1,6 +1,8 @@
 package dev.unbox.core.journal;
 
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -16,5 +18,6 @@ public final class UnboxJournal {
     public long archiveBytesFreed;
     public long tailTruncatedTo = -1L;
     public Set<String> completedEntries = new LinkedHashSet<>();
+    public Map<String, Set<Integer>> completedChunks = new LinkedHashMap<>();
     public boolean completed;
 }

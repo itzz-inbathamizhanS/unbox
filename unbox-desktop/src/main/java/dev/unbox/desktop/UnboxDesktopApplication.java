@@ -8,6 +8,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 
+import javax.swing.JOptionPane;
 import javax.swing.SwingUtilities;
 
 /**
@@ -17,6 +18,7 @@ import javax.swing.SwingUtilities;
 public class UnboxDesktopApplication {
 
     public static void main(String[] args) {
+        Thread.setDefaultUncaughtExceptionHandler((t, ex) -> ex.printStackTrace());
         UnboxTheme.apply(false);
 
         ConfigurableApplicationContext ctx = new SpringApplicationBuilder(UnboxDesktopApplication.class)
@@ -26,7 +28,10 @@ public class UnboxDesktopApplication {
 
         UnboxJobService jobService = ctx.getBean(UnboxJobService.class);
         SwingUtilities.invokeLater(() -> {
-            MainFrame frame = new MainFrame(jobService);
+            MainFrame frame = new MainFrame(jobService, () -> {
+                ctx.close();
+                System.exit(0);
+            });
             frame.setVisible(true);
         });
     }

@@ -11,12 +11,15 @@ import com.sun.jna.win32.StdCallLibrary;
 import com.sun.jna.win32.W32APIOptions;
 
 import java.io.IOException;
+import java.nio.file.FileStore;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
 
 /**
- * Windows NTFS sparse file control using Kernel32 DeviceIoControl via JNA.
- * Enables punching 64 KB-aligned holes inside an archive on disk to free clusters immediately.
+ * OS sparse file hole-punching support:
+ * - Windows NTFS/ReFS via Kernel32 DeviceIoControl (FSCTL_SET_SPARSE + FSCTL_SET_ZERO_DATA)
+ * - Linux ext4/xfs/btrfs/f2fs/tmpfs via libc fallocate (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)
  */
 public final class NtfsSparseSupport {
     private static final int FSCTL_SET_SPARSE = 0x000900C4;
@@ -26,14 +29,39 @@ public final class NtfsSparseSupport {
     private static final int OPEN_EXISTING = 3;
     private static final long CLUSTER_ALIGN_BYTES = 64L * 1024L;
 
-    private static final boolean IS_WINDOWS =
-            System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    private static final String OS_NAME = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+    private static final boolean IS_WINDOWS = OS_NAME.contains("win");
+    private static final boolean IS_LINUX = OS_NAME.contains("linux");
 
     private NtfsSparseSupport() {
     }
 
     public static boolean isWindows() {
         return IS_WINDOWS;
+    }
+
+    public static boolean isSparseSupported(Path targetPath) {
+        try {
+            Path p = targetPath.toAbsolutePath().normalize();
+            while (p != null && !Files.exists(p)) {
+                p = p.getParent();
+            }
+            if (p == null) {
+                return false;
+            }
+            FileStore store = Files.getFileStore(p);
+            String fsType = store.type().toUpperCase(Locale.ROOT);
+            if (IS_WINDOWS) {
+                return fsType.contains("NTFS") || fsType.contains("REFS");
+            }
+            if (IS_LINUX) {
+                return fsType.contains("EXT4") || fsType.contains("XFS")
+                        || fsType.contains("BTRFS") || fsType.contains("F2FS") || fsType.contains("TMPFS");
+            }
+            return false;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     public static long alignUp(long value) {
@@ -49,12 +77,15 @@ public final class NtfsSparseSupport {
      * Returns the number of aligned bytes requested for deallocation.
      */
     public static long punchHole(Path file, long startOffset, long endOffset) throws IOException {
-        if (!IS_WINDOWS) {
-            return 0L;
-        }
         long alignedStart = alignUp(Math.max(0L, startOffset));
         long alignedEnd = alignDown(endOffset);
         if (alignedEnd <= alignedStart) {
+            return 0L;
+        }
+        if (IS_LINUX) {
+            return punchLinuxHole(file, alignedStart, alignedEnd - alignedStart);
+        }
+        if (!IS_WINDOWS) {
             return 0L;
         }
 
@@ -108,6 +139,29 @@ public final class NtfsSparseSupport {
         } finally {
             Kernel32Ext.INSTANCE.CloseHandle(handle);
         }
+    }
+
+    private static long punchLinuxHole(Path file, long offset, long length) {
+        final int O_RDWR = 2;
+        final int FALLOC_FL_KEEP_SIZE = 0x01;
+        final int FALLOC_FL_PUNCH_HOLE = 0x02;
+        int fd = LinuxLibC.INSTANCE.open(file.toAbsolutePath().toString(), O_RDWR);
+        if (fd < 0) {
+            return 0L;
+        }
+        try {
+            int rc = LinuxLibC.INSTANCE.fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, length);
+            return rc == 0 ? length : 0L;
+        } finally {
+            LinuxLibC.INSTANCE.close(fd);
+        }
+    }
+
+    private interface LinuxLibC extends com.sun.jna.Library {
+        LinuxLibC INSTANCE = Native.load("c", LinuxLibC.class);
+        int open(String pathname, int flags);
+        int fallocate(int fd, int mode, long offset, long len);
+        int close(int fd);
     }
 
     @Structure.FieldOrder({"FileOffset", "BeyondFinalZero"})
