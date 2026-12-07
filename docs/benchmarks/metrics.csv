@@ -1,0 +1,7 @@
+scenario,input_bytes,output_bytes,traditional_peak_disk_bytes,unbox_peak_disk_bytes,network_bytes,elapsed_ms,avg_mbps,peak_heap_mb,proof_note
+"1. 100 Mbps Stream (80 MB ZIP)",83887014,83886080,167773094,83886080,83887254,6985,96.08,188.00,"0 B archive stored; CRC32 verified=true"
+"2. Dropout & Chunk Resume (48 MB)",50331784,50331648,100663432,50331648,33554598,4329,108.52,59.31,"Part existed=true; Run2 fetched only 32.00 MB of 48 MB; CRC=true"
+"3. Selective Remote (10% of 100 MB)",104858762,10485760,209716362,10485760,10488114,152,552.01,236.60,"Preview=1.13 KB (10 entries); Saved 90% network"
+"4. Local ZIP Reverse Truncate (100 MB)",104858762,104857600,209716362,115344522,0,94,0.00,228.62,"Strategy=REVERSE_TRUNCATE; Freed=100.00 MB; SourceDeleted=true"
+"5. Local TAR.GZ Hole-Punch (80 MB)",83912249,83886080,167798329,88670741,0,123,0.00,98.77,"SparseCapable=true; MidStreamFreed=80.02 MB; Strategy=NTFS_SPARSE_HOLE_PUNCH; Deleted=true"
+"6. Split ZIP.001-.005 Cleanup (50 MB)",52429392,52428800,104858192,70779695,0,48,0.00,86.91,"AllPartsDeleted=true; Freed=50.00 MB"

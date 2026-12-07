@@ -237,6 +237,7 @@ public class UnboxEngine {
 
         boolean deletedSource = false;
         long bytesFreed = 0L;
+        List<Path> splitPartsToCleanup = format.isSplit() ? SplitVolumeResolver.resolveParts(abs) : List.of(abs);
 
         try {
             if (format == ArchiveFormat.ZIP) {
@@ -310,7 +311,7 @@ public class UnboxEngine {
             }
 
             if (!options.keepArchive() && options.selectedEntries() == null) {
-                deletedSource = cleanupSourceAfterVerification(abs, format);
+                deletedSource = cleanupPathsAfterVerification(splitPartsToCleanup);
                 bytesFreed = Math.max(bytesFreed, totalArchiveSize);
             }
 
@@ -386,15 +387,12 @@ public class UnboxEngine {
         }
     }
 
-    private static boolean cleanupSourceAfterVerification(Path abs, ArchiveFormat format) throws IOException {
-        if (format.isSplit()) {
-            boolean allDeleted = true;
-            for (Path p : SplitVolumeResolver.resolveParts(abs)) {
-                allDeleted &= Files.deleteIfExists(p) || !Files.exists(p);
-            }
-            return allDeleted;
+    private static boolean cleanupPathsAfterVerification(List<Path> paths) throws IOException {
+        boolean allDeleted = true;
+        for (Path p : paths) {
+            allDeleted &= Files.deleteIfExists(p) || !Files.exists(p);
         }
-        return Files.deleteIfExists(abs);
+        return allDeleted;
     }
 
     private static InputStream limitStream(InputStream in, long maxBytes) {

@@ -1,66 +1,167 @@
 # Unbox
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-D96B8C.svg)](LICENSE)
+[![Java 21](https://img.shields.io/badge/Java-21%20LTS-B8BFCF.svg)](pom.xml)
+[![CI](https://img.shields.io/github/actions/workflow/status/itzz-inbathamizhanS/unbox/ci.yml?label=CI&color=2E9E6B)](.github/workflows/ci.yml)
 
-**Zero-overhead streaming download extractor and in-place archive unpacker for Windows, macOS, and Linux.**
+**Zero-overhead streaming download extractor and in-place archive unpacker.**  
+Stop needing **2× free disk space** just to download or unpack huge archives.
 
-Unbox eliminates the **2× disk-space penalty** when downloading or unpacking archives of any size (`.zip`, `.tar`, `.tar.gz`, `.tar.zst`, `.tar.xz`, `.tar.bz2`, `.7z`, `.rar`, and split volumes `.001` / `.partN.rar`):
-
-1. **Stream-Extract From URL (`get` / `list`)**: Reads only the remote archive index over HTTP `Range` requests, lets you preview & pick files, streams entries continuously (including parallel 16 MB chunk channels for large `STORED` entries with automatic retries), verifies `CRC32`, and writes only extracted files—saving **0 bytes** of archive on disk.
-2. **In-Place Shrink Extraction (`unpack` / `check`)**: Unpacks archives already sitting on disk under tight storage limits using preflight filesystem checks, reverse tail-truncation (`.zip`), Windows NTFS/ReFS `FSCTL_SET_ZERO_DATA` & Linux `fallocate` hole-punching, split-part cleanup, and atomic `.unbox-journal` crash-safe checkpoints.
+Unbox solves both halves of the storage wall for archives of **any size** (50 MB to 200+ GB):
+1. **Unpack *While* Downloading (`get` / `list`):** Peeks at the file list inside a download link over HTTP `Range`, lets you pick specific files, streams directly through decompression + `CRC32` verification straight to disk, and saves **0 bytes** of `.zip` / `.7z` / `.tar.*`.
+2. **Shrink *While* Extracting Local Files (`unpack` / `check`):** Already downloaded a huge archive and have very little free space left? Unbox checks your drive first, then shrinks the archive in real time using **reverse tail-truncation** (`.zip`), **NTFS / Linux sparse hole-punching** (`.tar.*`, `.7z`, `.rar`), or **part-by-part volume cleanup** (`.001`) until the archive disappears.
 
 ---
 
-## Independent Deliverables
+## Screenshots
 
-* **`unbox-core`**: Pure Java 21 extraction, HTTP `Range`, sparse hole-punching, preflight, and journaling engine.
-* **`unbox-cli`**: Standalone CLI executable (`unbox.exe`) powered by Picocli + `unbox-core`.
-* **`unbox-desktop`**: Standalone Desktop App (`Unbox.exe`) powered by embedded Spring Boot queue + Swing/FlatLaf UI themed in **Eosine Pink (`#D96B8C`)** & **Neutral Gray (`#B8BFCF`)**.
+### Desktop App — Light Mode (Streaming a 208 GB Link with Live `MB/s` + `Mbps`)
+![Unbox Desktop Light Mode](docs/screenshots/desktop-light.png)
+
+### Desktop App — Dark Mode (In-Place Local Shrink with NTFS Hole-Punching)
+![Unbox Desktop Dark Mode](docs/screenshots/desktop-dark.png)
+
+### Remote File Preview & Selective Picker (Pick Only What You Need Before Downloading)
+![Unbox Preview and Pick Dialog](docs/screenshots/preview-picker.png)
+
+### Standalone CLI (`unbox.exe`)
+![Unbox CLI Demo](docs/screenshots/cli-demo.png)
+
+---
+
+## Real-Time Simulation & Performance Proof
+
+Measured live on Windows 11 NTFS (`Java 21.0.12.1`) via [`scripts/run-simulation.ps1`](scripts/run-simulation.ps1) (full raw metrics in [`docs/benchmarks/metrics.csv`](docs/benchmarks/metrics.csv) and [`docs/benchmarks/simulation_report.md`](docs/benchmarks/simulation_report.md)):
+
+![Unbox Peak Disk Comparison Chart](docs/screenshots/benchmark-disk-comparison.png)
+
+| Simulation Scenario | Elapsed Time | Network Read | Traditional Peak Disk (2×) | Unbox Peak Disk | Space Saved | Verified Outcome |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **1. 100 Mbps Throttled Stream (`80 MB` ZIP)** | 6,985 ms | 80.00 MB | 160.00 MB | **80.00 MB** | **50.0%** | **96.1 Mbps** sustained; `0 B` archive stored; `CRC32` verified |
+| **2. Dropout & Chunk Resume (`48 MB` ZIP)** | 4,329 ms | 32.00 MB (Run 2) | 96.00 MB | **48.00 MB** | **50.0%** | `.unbox-part` persisted; resumed skipping finished 16 MB chunk; `CRC32` verified |
+| **3. Selective Remote (`10%` of `100 MB` ZIP)** | 152 ms | 10.00 MB | 200.00 MB | **10.00 MB** | **95.0%** | Preview read only **1.13 KB**; saved **90%** bandwidth |
+| **4. Local ZIP Reverse Truncate (`100 MB`)** | 94 ms | 0 B | 200.00 MB | **110.00 MB** | **45.0%** | `REVERSE_TRUNCATE`; `100.00 MB` freed; source deleted |
+| **5. Local `TAR.GZ` Hole-Punch (`80 MB`)** | 123 ms | 0 B | 160.02 MB | **84.56 MB** | **47.2%** | Windows `FSCTL_SET_ZERO_DATA` freed `80.02 MB` physical NTFS clusters mid-stream |
+| **6. Split `.zip.001`–`.005` Cleanup (`50 MB`)** | 48 ms | 0 B | 100.00 MB | **67.50 MB** | **32.5%** | Volumes deleted progressively; `AllPartsDeleted=true` |
+
+> **Real-world 208.62 GB archive check:** `unbox.exe list` indexed a live 154-entry, **208.62 GB** remote `.zip` URL in **~3 seconds** while downloading only **102.90 KB**.
+
+---
+
+## Supported Formats
+
+| Format | Remote URL Streaming | Remote File Preview | Selective Extraction | Local In-Place Shrink Strategy |
+| :--- | :---: | :---: | :---: | :--- |
+| **`.zip` / Zip64** | ✅ (`Range` + sequential fallback) | ✅ | ✅ | Reverse tail-truncation + mid-entry sparse punch |
+| **`.tar`, `.tar.gz`, `.tgz`** | ✅ (Zero-`Range` stream) | First 2 MB header peek | ✅ | Forward NTFS / Linux sparse hole-punching |
+| **`.tar.zst`, `.tar.xz`, `.tar.bz2`** | ✅ (Zero-`Range` stream) | First 2 MB header peek | ✅ | Forward NTFS / Linux sparse hole-punching |
+| **`.7z`** | ✅ (HTTP `Range` seekable) | ✅ | ✅ | Forward NTFS / Linux sparse hole-punching |
+| **`.rar` (RAR4 & RAR5)** | ✅ (RAR4 stream) | Local RAR4 | ✅ | Forward sparse hole-punching (RAR5 uses `7z`/`unrar` if installed) |
+| **Split (`.zip.001`, `.7z.001`, `.part1.rar`)** | — | ✅ | ✅ | Progressive volume deletion as cursor passes |
 
 ---
 
 ## Quick Start
 
-### 1. Run Standalone Windows `.exe` Packages (No Java Required on End-User PCs)
+### Option A: Run Standalone Windows `.exe` Apps (No Java Required on End-User PCs)
+
+Build both self-contained portable apps (each bundles its own private Java 21 `runtime\`):
+
 ```powershell
-# Build portable self-contained executables (includes private JVM runtime):
 powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1
-
-# Desktop App:
-.\dist\desktop\Unbox\Unbox.exe
-
-# CLI Tool:
-.\dist\cli\unbox\unbox.exe --help
-.\dist\cli\unbox\unbox.exe list "https://example.com/archive.zip"
-.\dist\cli\unbox\unbox.exe get  "https://example.com/archive.zip" -o .\output
-.\dist\cli\unbox\unbox.exe check .\huge.zip -o .\output
-.\dist\cli\unbox\unbox.exe unpack .\huge.zip -o .\output
 ```
 
-### 2. Build, Test & Reproduce Benchmarks (Developers)
+* **Desktop App:** Double-click `dist\desktop\Unbox\Unbox.exe`
+* **CLI Tool:** Run `dist\cli\unbox\unbox.exe --help` (or add `dist\cli\unbox` to your Windows `PATH` to run `unbox` from anywhere)
+
+> **Sharing with others:** Zip the entire folder (`dist\desktop\Unbox\` or `dist\cli\unbox\`) keeping `app\` and `runtime\` beside the `.exe`. End users do **not** need Java installed.
+
+---
+
+### Option B: CLI Cookbook (`unbox.exe`)
+
 ```powershell
-# Run full unit & integration test suite across all 3 modules:
+# 1. Inspect files & sizes inside a remote URL before downloading anything:
+unbox list "https://example.com/large-dataset.zip"
+
+# 2. Stream-extract an entire URL straight to disk (0 bytes archive stored):
+unbox get "https://example.com/large-dataset.zip" -o D:\Datasets\Out -t 4
+
+# 3. Extract ONLY specific folders or files from a huge remote ZIP:
+unbox get "https://example.com/large-dataset.zip" -o D:\Out --only docs/ --only model.bin
+
+# 4. Stream from an authenticated link using custom HTTP headers:
+unbox get "https://api.example.com/pack.zip" -o D:\Out -H "Authorization: Bearer YOUR_TOKEN"
+
+# 5. Check whether a local archive fits before modifying anything (safe dry run):
+unbox check D:\Downloads\archive.7z -o D:\Extracted
+
+# 6. Unpack & shrink a local archive in place (prompt asks confirmation; add -y for scripts):
+unbox unpack D:\Downloads\archive.zip -o D:\Extracted -y
+
+# 7. Extract a password-protected archive:
+unbox unpack D:\Downloads\secret.zip -o D:\Out -p "my-password"
+
+# 8. Unpack split multi-part archives (.001, .002, ...), deleting finished parts as it goes:
+unbox unpack D:\Downloads\pack.zip.001 -o D:\Out -y
+```
+
+---
+
+### Option C: Desktop App Guide (`Unbox.exe`)
+
+1. **Paste a Link or Drag-and-Drop a File** anywhere onto the Unbox window (or click **Browse File...**).
+2. **Choose Output Folder** (`Choose Folder...`) — the **Free Space** badge updates live in the top right.
+3. *(Optional)* Enter **Password**, adjust **Threads (1–12)**, or click **HTTP Headers** to add auth tokens/cookies.
+4. Click **Check Space** to verify storage feasibility, or **Preview & Pick** to browse & select individual files inside the archive.
+5. Click **Unbox Now** (Eosine Pink) to start—use **Pause / Resume / Cancel**, **Open Folder** on completed jobs, **Clear Done**, or **Dark Mode / Light Mode** anytime.
+
+---
+
+## Troubleshooting & Safety FAQ
+
+* **What if my internet drops at 140 GB?**  
+  Unbox writes completed files and 16 MB chunk checkpoints to `.unbox-journal` and stages partial downloads in `.unbox-part`. Simply run the exact same command/URL again to resume without re-downloading completed chunks.
+* **What if a file inside my `.zip` gets corrupted on the network?**  
+  Every extracted entry is staged in `.unbox-part` and verified against its `CRC32` checksum before promoting to the final filename or deleting any source data.
+* **Can I shrink `.tar.gz` or `.7z` on a FAT32 or exFAT USB drive?**  
+  Windows sparse cluster deallocation (`FSCTL_SET_ZERO_DATA`) requires **NTFS** or **ReFS** (and on Linux requires `ext4`/`xfs`/`btrfs`/`f2fs`). `Check Space` automatically detects filesystem capability and warns you before touching your archive.
+* **Why does a 100 Mbps connection show ~11–12 MB/s?**  
+  `100 Mbps` (megabits/sec) equals **12.5 MB/s** (megabytes/sec) theoretical maximum. Unbox displays both units (`11.5 MB/s (92.0 Mbps)`) using a 3-second rolling window.
+
+---
+
+## Build, Test & Reproduce Benchmarks (Developers)
+
+```powershell
+# Run full unit & integration test suite (all 3 modules):
 .\mvnw.cmd test
 
-# Run reproducible storage & network amplification benchmark:
+# Run the 6-scenario real-time environment simulation & regenerate docs/benchmarks/:
+powershell -ExecutionPolicy Bypass -File scripts\run-simulation.ps1
+
+# Run the 100 MB quick benchmark:
 powershell -ExecutionPolicy Bypass -File scripts\run-benchmarks.ps1
 ```
 
----
-
-## Benchmark Summary (100 MB Workload, 10 × 10 MB Shards)
-
-| Mode | Wall Time | Network Read | Peak Disk Footprint | Amplification |
-| :--- | :---: | :---: | :---: | :---: |
-| Traditional Download + Extract | — | 100.00 MB | 200.00 MB | 2.00× |
-| Unbox Remote Preview (`list`) | 138 ms | 1.13 KB | 0 B | 0.00× |
-| Unbox Selective Stream (10%) | 273 ms | 10.00 MB | 10.00 MB | 0.10× (CRC32 verified) |
-| Unbox Full Remote Stream | 460 ms | 100.00 MB | 100.00 MB | 1.00× |
-| Unbox Local In-Place Shrink | 102 ms | 0 B | 110.00 MB | 1.10× (`source_deleted=true`) |
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full module and protocol breakdown.
 
 ---
 
-## Research Paper & License
+## Research Paper & Citation
 
-* Draft research manuscript & bibliography: [`paper/paper.md`](paper/paper.md), [`paper/paper.bib`](paper/paper.bib)
-* Licensed under the [MIT License](LICENSE).
+A draft research manuscript formatted for the *Journal of Open Source Software (JOSS)* is located at [`paper/paper.md`](paper/paper.md) and [`paper/paper.bib`](paper/paper.bib).
+
+```bibtex
+@software{unbox2026,
+  author  = {Inbathamizhan S},
+  title   = {Unbox: Zero-Overhead Streaming Download Extraction and In-Place Archive Unpacking},
+  year    = {2026},
+  url     = {https://github.com/itzz-inbathamizhanS/unbox},
+  license = {MIT}
+}
+```
+
+## License
+
+Licensed under the [MIT License](LICENSE).

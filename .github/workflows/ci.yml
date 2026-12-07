@@ -1,0 +1,39 @@
+name: Unbox CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+
+      - name: Build & run unit/integration tests
+        run: ./mvnw test package
+        shell: bash
+
+      - name: Run real-time environment simulation suite
+        run: |
+          ./mvnw -q -pl unbox-core -am test-compile
+          java -cp "unbox-core/target/test-classes:unbox-cli/target/unbox-cli.jar" dev.unbox.core.UnboxSimulationRunner
+        if: runner.os == 'Linux'
+        shell: bash
+
+      - name: Run real-time environment simulation suite (Windows)
+        run: powershell -ExecutionPolicy Bypass -File scripts\run-simulation.ps1
+        if: runner.os == 'Windows'

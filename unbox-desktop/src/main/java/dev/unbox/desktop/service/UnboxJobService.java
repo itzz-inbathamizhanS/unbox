@@ -52,6 +52,13 @@ public class UnboxJobService {
         }
     }
 
+    public void addDisplayJobForTest(String title, String source, boolean remote, Path outputDir, ProgressSnapshot snapshot) {
+        UnboxJob job = new UnboxJob(title, source, remote, outputDir);
+        job.progress = snapshot;
+        jobs.add(0, job);
+        notifyChanged();
+    }
+
     public void addChangeListener(Runnable listener) {
         changeListeners.add(listener);
     }

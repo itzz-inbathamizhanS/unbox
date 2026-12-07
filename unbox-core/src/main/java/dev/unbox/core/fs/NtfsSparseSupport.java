@@ -72,6 +72,24 @@ public final class NtfsSparseSupport {
         return value & ~(CLUSTER_ALIGN_BYTES - 1);
     }
 
+    public static long getAllocatedBytesOnDisk(Path file) {
+        if (!Files.exists(file)) {
+            return 0L;
+        }
+        try {
+            if (IS_WINDOWS) {
+                IntByReference high = new IntByReference();
+                int low = Kernel32Ext.INSTANCE.GetCompressedFileSize(file.toAbsolutePath().toString(), high);
+                if (low != -1 || Native.getLastError() == 0) {
+                    return (Integer.toUnsignedLong(high.getValue()) << 32) | Integer.toUnsignedLong(low);
+                }
+            }
+            return Files.size(file);
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
     /**
      * Marks a file sparse and punches zero-data holes across [alignedStart, alignedEnd).
      * Returns the number of aligned bytes requested for deallocation.
@@ -195,5 +213,7 @@ public final class NtfsSparseSupport {
         );
 
         boolean CloseHandle(WinNT.HANDLE hObject);
+
+        int GetCompressedFileSize(String lpFileName, IntByReference lpFileSizeHigh);
     }
 }

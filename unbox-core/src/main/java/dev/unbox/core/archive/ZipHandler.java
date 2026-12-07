@@ -173,8 +173,8 @@ final class ZipHandler {
                 if (control != null && control.isCancelled()) {
                     throw new CancellationException("Job cancelled by user");
                 }
-                if (plan.method() == ZipEntry.STORED && plan.compressedSize() >= multiChunkThreshold && threads > 1) {
-                    // Stream huge STORED files at full wire speed using parallel HTTP Range chunks directly into FileChannel
+                if (plan.method() == ZipEntry.STORED && plan.compressedSize() >= multiChunkThreshold) {
+                    // Stream large STORED files using resumable 16 MB Range chunks directly into .unbox-part FileChannel
                     try {
                         streamLargeStoredEntryParallel(client, uri, plan, threads, options, reporter, control, journalPath, journal, contentLength);
                     } catch (InterruptedException ie) {

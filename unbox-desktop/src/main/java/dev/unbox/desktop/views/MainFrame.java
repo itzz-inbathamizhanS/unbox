@@ -60,7 +60,7 @@ public class MainFrame extends JFrame {
     private final JTextField outputField = new JTextField(Path.of(System.getProperty("user.home"), "Downloads", "Unboxed").toString());
     private final JPasswordField passwordField = new JPasswordField();
     private final JSpinner threadsSpinner = new JSpinner(new SpinnerNumberModel(4, 1, 12, 1));
-    private final JCheckBox keepArchiveCheck = new JCheckBox("Keep original archive (uses standard 2x space)");
+    private final JCheckBox keepArchiveCheck = new JCheckBox("Keep original archive (2x space) ");
     private final JLabel freeSpaceBadge = new JLabel();
     private final JLabel preflightLabel = new JLabel("Paste a download URL or drop a local archive (.zip, .7z, .rar, .tar.*, .001).");
     private final JPanel jobsListPanel = new JPanel();
@@ -79,8 +79,8 @@ public class MainFrame extends JFrame {
         this.jobService = jobService;
         setTitle("Unbox — Zero-Overhead Archive Extractor");
         setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
-        setSize(960, 700);
-        setMinimumSize(new Dimension(800, 560));
+        setSize(1020, 700);
+        setMinimumSize(new Dimension(860, 580));
         setLocationRelativeTo(null);
 
         addWindowListener(new java.awt.event.WindowAdapter() {
@@ -106,6 +106,27 @@ public class MainFrame extends JFrame {
         buildUi();
         refreshDiskSpaceBadge();
         jobService.addChangeListener(this::scheduleJobsRefresh);
+    }
+
+    public void setPreviewStateForTest(String source, String output, String preflightText, boolean ok) {
+        sourceField.setText(source);
+        outputField.setText(output);
+        preflightLabel.setText(preflightText);
+        preflightLabel.setForeground(ok ? UnboxTheme.SUCCESS_GREEN : UnboxTheme.muted());
+        refreshJobsPanel();
+        refreshDiskSpaceBadge();
+    }
+
+    public void applyThemeForTest(boolean dark) {
+        UnboxTheme.apply(dark);
+        jobRows.clear();
+        emptyQueueLabel = null;
+        SwingUtilities.updateComponentTreeUI(this);
+        buildUi();
+        refreshDiskSpaceBadge();
+        refreshJobsPanel();
+        revalidate();
+        repaint();
     }
 
     private void scheduleJobsRefresh() {
@@ -149,6 +170,7 @@ public class MainFrame extends JFrame {
         JLabel subtitle = new JLabel("Stream-Unpack Links & Shrink Local Archives");
         subtitle.setFont(new Font("Segoe UI", Font.PLAIN, 13));
         subtitle.setForeground(UnboxTheme.muted());
+        subtitle.setBorder(BorderFactory.createEmptyBorder(2, 0, 0, 8));
 
         left.add(title);
         left.add(subtitle);
@@ -242,12 +264,13 @@ public class MainFrame extends JFrame {
         optsRow.add(keepArchiveCheck);
         card.add(optsRow, g);
 
-        // Row 3: Preflight status + Actions
-        g.gridx = 0; g.gridy = 3; g.gridwidth = 2; g.weightx = 1;
+        // Row 3: Full-width Preflight status bar
+        g.gridx = 0; g.gridy = 3; g.gridwidth = 3; g.weightx = 1;
         preflightLabel.setForeground(UnboxTheme.muted());
         card.add(preflightLabel, g);
 
-        g.gridx = 2; g.gridwidth = 1; g.weightx = 0;
+        // Row 4: Action buttons right-aligned
+        g.gridx = 0; g.gridy = 4; g.gridwidth = 3; g.weightx = 1;
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         actions.setOpaque(false);
 
@@ -385,9 +408,9 @@ public class MainFrame extends JFrame {
 
             bar.setStringPainted(true);
 
-            JPanel bottom = new JPanel(new BorderLayout());
+            JPanel bottom = new JPanel(new BorderLayout(10, 0));
             bottom.setOpaque(false);
-            bottom.add(msgLabel, BorderLayout.WEST);
+            bottom.add(msgLabel, BorderLayout.CENTER);
 
             buttonsPanel.setOpaque(false);
             pauseBtn.addActionListener(e -> jobService.togglePause(job));
