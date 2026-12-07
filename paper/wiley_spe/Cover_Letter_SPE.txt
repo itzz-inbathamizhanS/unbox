@@ -1,0 +1,22 @@
+Date: 08 December 2026
+
+Dear Editors-in-Chief and Editorial Board,
+Software: Practice and Experience (John Wiley & Sons)
+
+Please consider our manuscript, "Unbox: A Zero-Overhead Streaming Download Extractor and In-Place Archive Unpacker," for publication as a Research Article in Software: Practice and Experience.
+
+Alignment with Aims and Scope:
+This work falls squarely within the journal's focus on detailed systems accounts, practical software tools, and comparative tool evaluations. Specifically, Unbox resolves the 2x disk-space amplification bottleneck encountered when acquiring or unpacking multi-gigabyte software distributions and research datasets. We detail the protocol, filesystem, and concurrency engineering required to combine RFC 9110 HTTP Range streaming with kernel-level NTFS/Linux sparse hole-punching and atomic crash-safe journaling inside independent Java 21 CLI and Desktop applications.
+
+Declarations:
+- This manuscript is original, has not been published previously, and is not under consideration elsewhere.
+- We select the standard Subscription (Copyright Transfer Agreement) publishing model (no Open Access APC).
+- All source code, benchmark scripts, and evaluation datasets are publicly archived under the MIT License at:
+  https://github.com/itzz-inbathamizhanS/unbox
+
+Thank you for your time and consideration.
+
+Sincerely,
+Inbathamizhan S
+Email: tamil9787352193@gmail.com
+GitHub: https://github.com/itzz-inbathamizhanS/unbox

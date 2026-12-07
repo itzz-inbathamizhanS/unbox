@@ -1,0 +1,221 @@
+\documentclass[12pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{times}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage[super,comma,sort&compress]{natbib}
+
+\title{Unbox: A Zero-Overhead Streaming Download Extractor and In-Place Archive Unpacker}
+\author{Inbathamizhan S$^{1}$\thanks{Corresponding author: \texttt{tamil9787352193@gmail.com}; Address: [Street, City, State, PIN, India]; Phone: [+91-XXXXXXXXXX]; ORCID: \url{https://orcid.org/[add-your-orcid-id]}}\\
+$^{1}$Independent Software Systems Researcher, India}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent\textbf{Short Running Title:} Unbox: Zero-Overhead Streaming and In-Place Archive Extraction
+
+\section*{Statements and Declarations}
+\noindent\textbf{Data Availability Statement:} The complete Java 21 source code, unit tests, simulation harness, empirical CSV datasets, and figure generation scripts supporting the findings of this study are openly available on GitHub at \url{https://github.com/itzz-inbathamizhanS/unbox} (MIT License).
+
+\noindent\textbf{Funding Statement:} This work received no specific grant from any funding agency in the public, commercial, or not-for-profit sectors.
+
+\noindent\textbf{Conflict of Interest Disclosure:} The author declares no conflict of interest.
+
+\section*{Practitioner Points}
+\begin{enumerate}
+  \item Unbox eliminates the traditional 2x disk-space penalty by streaming remote ZIP, 7z, and compressed TAR archives directly from HTTP Range requests into CRC32-verified files without storing the container.
+  \item For archives already on disk, Unbox minimizes peak storage using preflight space verification, reverse ZIP tail-truncation, and OS sparse hole-punching (NTFS \texttt{FSCTL\_SET\_ZERO\_DATA} and Linux \texttt{fallocate}).
+  \item Atomic checkpoints (\texttt{.unbox-journal}) and 16 MB chunk-level staging (\texttt{.unbox-part}) enable crash-safe resumption on unstable connections.
+\end{enumerate}
+
+\begin{abstract}
+Acquiring and unpacking multi-gigabyte archives such as machine learning model checkpoints, scientific datasets, and software distributions typically follows a two-phase download-then-extract workflow that imposes at least a 2x peak disk-space penalty: storage must simultaneously accommodate both the downloaded container and its extracted payload. Existing partial-download ZIP clients operate exclusively over HTTP without local disk reclamation, whereas local in-place extractors operate strictly offline and require full prior download. We present Unbox, an open-source Java 21 software system that unifies network zero-archive streaming and filesystem-level in-place reclamation across ZIP, 7z, RAR, TAR variants, and split multi-part archives through independent command-line and desktop applications. Over HTTP/2, Unbox reads remote ZIP Central Directories via bounded byte-range caching while skipping eager local header scans, extracts selected entries over continuous and parallel 16 MB range streams, and validates CRC32 checksums before atomic staging promotion. Locally, Unbox executes preflight space feasibility checks and reclaims disk blocks incrementally via reverse tail-truncation or 64 KB-aligned kernel sparse hole-punching backed by atomic crash-recovery journals. Empirical evaluations on Windows 11 NTFS demonstrate that Unbox reduces peak storage on a 256 MB archive from 512.00 MB (2.00x) to 256.00 MB (1.00x) during remote streaming and 287.25 MB (1.12x) during local in-place extraction, scales linearly from 25.0 Mbps (1 thread) to 200.1 Mbps (8 threads), and indexes a live 208.62 GB remote ZIP archive in approximately 3 seconds while reading only 102.90 KB.
+\end{abstract}
+
+\noindent\textbf{Keywords:} streaming decompression; HTTP range requests; sparse files; in-place extraction; archive formats; storage optimization
+
+\newpage
+
+\section{Introduction}
+Modern software artifacts, containerized SDKs, genomic repositories, and deep-learning model weights regularly exceed 50 to 200 GB and are packaged in compressed archive formats such as ZIP, 7z, RAR, compressed TAR (\texttt{.tar.gz}, \texttt{.tar.zst}, \texttt{.tar.xz}), or split multi-part volumes (\texttt{.001}). Under conventional download-and-extract workflows, a user downloading a 200 GB archive must reserve 400 GB or more of free disk space until extraction finishes and the original archive is manually deleted. On cloud virtual machines, developer laptops, and shared workstations where storage capacity is tightly provisioned, this 2x storage amplification frequently prevents extraction even when the final payload fits comfortably on disk.
+
+Addressing this bottleneck requires overcoming two orthogonal structural constraints. First, indexed archive containers such as ZIP\cite{pkware2020appnote} and 7z store their authoritative file directories at the end of the byte stream, forcing naive HTTP clients to download the entire archive before discovering file offsets. Second, linear compressed streams such as \texttt{.tar.gz} and solid 7z archives must be decoded sequentially from byte zero, precluding simple tail truncation when reclaiming space from archives already stored locally.
+
+This paper presents the design, implementation, and empirical evaluation of \textbf{Unbox}, an open-source Java 21 toolkit that eliminates double-storage amplification across both remote acquisition and local extraction workflows. Unbox shares a pure-Java core library (\texttt{unbox-core}) across two independent deliverables: a fast console CLI (\texttt{unbox-cli}) and a standalone desktop application (\texttt{unbox-desktop}) featuring an embedded Spring Boot Virtual-Thread queue and Swing/FlatLaf interface.
+
+\section{Background and Related Work}
+Archive container layouts dictate whether random access or linear streaming is possible. According to the PKWARE APPNOTE specification,\cite{pkware2020appnote} a ZIP container prepends a Local File Header (signature \texttt{0x04034b50}) to each entry payload and appends a Central Directory (\texttt{0x02014b50}) plus End of Central Directory (EOCD) record at the tail. Standard HTTP/1.1 and HTTP/2 semantics under IETF RFC 9110\cite{rfc9110} enable partial byte retrieval via \texttt{Accept-Ranges}, \texttt{Range}, and \texttt{206 Partial Content} responses, allowing compliant clients to retrieve tail metadata first before fetching individual file ranges.
+
+Several open-source utilities leverage RFC 9110 Range requests to inspect or selectively extract remote ZIP files, including \texttt{unzip-http},\cite{unziphttp} \texttt{python-remotezip},\cite{remotezip} \texttt{zipwire},\cite{zipwire} and \texttt{unzip-http-go}.\cite{unziphttpgo} Forward-only parsers such as \texttt{stream-unzip}\cite{streamunzip} and browser extensions such as DirectExtract or StreamSaver.js paired with \texttt{zip.js} avoid persisting the container during browser downloads. However, these tools are restricted strictly to the ZIP format, lack multi-chunk resumable recovery for multi-gigabyte entries, and provide no mechanism to shrink archives already present on local drives. Virtual filesystem tools such as \texttt{archivemount}\cite{archivemount} expose compressed files as read-only FUSE directories, sacrificing native I/O performance and failing to produce real writable output folders.
+
+In parallel, Rapidgzip\cite{knespel2023rapidgzip} demonstrated multi-core DEFLATE decompression and random seeking via speculative block boundary detection and cache prefetching, highlighting both the throughput gains of prefetch caching and the latency cost of uncached random seeks. For local storage reclamation, Windows NTFS/ReFS\cite{msftsparse} and Linux POSIX filesystems expose kernel sparse hole-punching primitives (\texttt{FSCTL\_SET\_ZERO\_DATA} and \texttt{fallocate} with \texttt{FALLOC\_FL\_PUNCH\_HOLE}, respectively), widely studied in compressed database storage engines.\cite{polarstore} HatchZip\cite{hatchzip} pioneered combining reverse tail truncation, forward hole punching, and atomic journaling for local archives, but operates exclusively offline. Table~\ref{tab:comparison} summarizes how Unbox bridges these previously disconnected capabilities.
+
+\begin{table}[htbp]
+\centering
+\caption{Comparison of Unbox against prior archive extraction and decompression tools.}
+\label{tab:comparison}
+\footnotesize
+\begin{tabular}{@{}lcccccp{2.6cm}@{}}
+\toprule
+System / Work & Remote Stream & Selective Pick & Multi-Chunk & Local Shrink & Crash Journal & Supported Formats \\
+\midrule
+Standard (7-Zip / unzip) & No & No & No & No & No & All \\
+unzip-http / remotezip & ZIP only & ZIP only & No & No & No & ZIP \\
+Rapidgzip (HPDC '23) & No & Seek \texttt{.gz} & CPU cores & No & No & Gzip \\
+HatchZip & No & No & No & Yes & Yes & ZIP, 7z, RAR, TAR \\
+\textbf{Unbox (This Work)} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes (16 MB)} & \textbf{Yes} & \textbf{Yes} & \textbf{ZIP, 7z, RAR, TAR, Split} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{System Architecture and Implementation}
+Unbox is engineered in Java 21 LTS as a three-module Maven project without runtime service coupling (Figure~\ref{fig:arch}). Both \texttt{unbox-cli} and \texttt{unbox-desktop} embed \texttt{unbox-core} at compile time, avoiding background daemon dependencies or open localhost ports while sharing identical extraction, preflight, and recovery semantics.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_architecture.tiff}
+  \caption{Modular software architecture of Unbox showing compile-time code sharing across standalone CLI and Desktop deliverables.}
+  \label{fig:arch}
+\end{figure}
+
+\subsection{Remote Zero-Archive Streaming and Single-Pass Indexing}
+When probing a remote URL, \texttt{HttpRangeClient} issues an HTTP \texttt{HEAD} request followed by a 1-byte \texttt{GET} Range fallback (\texttt{bytes=0-0}) to handle CDNs that omit \texttt{Accept-Ranges} on \texttt{HEAD} responses. Critically, \texttt{readRange} rejects unexpected \texttt{200 OK} full-body responses when $\texttt{start} > 0$ and reads strictly via bounded streams, preventing memory exhaustion on misbehaving servers.
+
+During initial testing against a 208.62 GB (154-entry) remote ZIP container, Apache Commons Compress \texttt{ZipFile} eagerly scanned every Local File Header across the entire file by default, triggering hundreds of unnecessary range requests. Configuring \texttt{ZipFile} with \texttt{setIgnoreLocalFileHeader(true)} over a 256 KB-paged LRU \texttt{SeekableByteChannel} limits directory inspection strictly to the tail Central Directory (102.90 KB total transferred in $\sim$3 seconds). For payload extraction, Unbox resolves the 30-byte Local File Header offset once per selected entry and opens a continuous Range stream (\texttt{STORED} directly or \texttt{DEFLATED} via nowrap \texttt{InflaterInputStream}). \texttt{STORED} entries $\ge$ 32 MB are partitioned into resumable 16 MB chunks written concurrently via Virtual Threads into a staging \texttt{.unbox-part} \texttt{FileChannel}.
+
+Listing~1 shows the core local-header offset resolution routine (formatted in 70-character ASCII lines):
+
+\begin{small}
+\begin{verbatim}
+static long resolveDataOffset(HttpRangeClient c, URI u,
+                              Map<String, String> hdrs,
+                              long lfhOffset) throws Exception {
+    byte[] lfh = c.readRange(u, hdrs, lfhOffset, 30);
+    ByteBuffer bb = ByteBuffer.wrap(lfh)
+                              .order(ByteOrder.LITTLE_ENDIAN);
+    int nameLen  = Short.toUnsignedInt(bb.getShort(26));
+    int extraLen = Short.toUnsignedInt(bb.getShort(28));
+    return lfhOffset + 30L + nameLen + extraLen;
+}
+\end{verbatim}
+\end{small}
+\noindent\textit{Listing 1. Single-request Local File Header data-offset calculation in \texttt{ZipHandler} (all lines $\le$ 70 ASCII chars).}
+
+\subsection{Local In-Place Shrinking and Crash-Safe Journaling}
+Before altering a local archive, \texttt{PreflightAnalyzer} evaluates usable disk space, estimated uncompressed output, largest single entry, and underlying filesystem sparse capability (\texttt{FileStore.type()} checking NTFS/ReFS on Windows and ext4/xfs/btrfs/f2fs/tmpfs on Linux). Based on container structure, Unbox selects one of three shrink strategies:
+
+\begin{enumerate}
+  \item \textbf{Reverse Tail-Truncation (ZIP):} Entries are sorted in descending order of Local Header offset (tail to front). After each entry finishes streaming and passes CRC32 validation, \texttt{FileChannel.truncate(localHeaderOffset)} reclaims the completed tail immediately. For individual entries larger than 64 MB, mid-entry NTFS sparse holes are also punched.
+  \item \textbf{Forward Sparse Hole-Punching (\texttt{.tar.*}, \texttt{.7z}, \texttt{.rar}):} \texttt{ForwardHolePunchingInputStream} wraps kernel \texttt{DeviceIoControl} calls (\texttt{FSCTL\_SET\_SPARSE} + \texttt{FSCTL\_SET\_ZERO\_DATA} aligned to 64 KB clusters via JNA on Windows, or POSIX \texttt{fallocate} on Linux) while preserving a 1 MB safety tail behind the cursor so buffered decompressors never read zeroed blocks.
+  \item \textbf{Split Volume Cleanup (\texttt{.001}, \texttt{.partN.rar}):} \texttt{SplitSeekableChannel} stitches parts virtually, records all volume paths upfront prior to extraction, and deletes completed leading volumes sequentially as the extraction cursor advances.
+\end{enumerate}
+
+To guarantee crash resilience and data integrity, \texttt{ExtractionSupport} stages every output file in a temporary \texttt{.unbox-part} file, computes CRC32 incrementally, and atomically updates \texttt{.unbox-journal} (via temporary file + \texttt{ATOMIC\_MOVE}) only after checksum verification and flush succeed. Transient HTTP/5xx/429 failures trigger up to four exponential-backoff retries.
+
+\section{Results and Empirical Evaluation}
+We evaluated Unbox on Windows 11 (x86\_64 NTFS, Oracle JDK 21.0.12.1) across four reproducible test suites: (A) 256 MB comparative workloads comparing Traditional Download+Unzip against Unbox Remote Streaming and Local In-Place Shrinking; (B) multi-connection scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-stream network throttle; (C) six real-time end-to-end simulations including dropout chunk resumption, NTFS cluster accounting via Windows \texttt{GetCompressedFileSize}, and split-volume deletion; and (D) remote directory indexing of an external 208.62 GB archive.
+
+\begin{table}[htbp]
+\centering
+\caption{Comparative storage amplification and throughput on 256 MB STORED and DEFLATED archives.}
+\label{tab:256mb}
+\footnotesize
+\begin{tabular}{@{}p{1.9cm}p{3.1cm}cccccc@{}}
+\toprule
+Workload & Mode & Archive & Output & Peak Disk & Amp. & Time & Speed \\
+ & & (MB) & (MB) & (MB) & & (ms) & (Mbps) \\
+\midrule
+256MB STORED & Traditional (Download+Unzip) & 256.00 & 256.00 & 512.00 & 2.00x & 5255 & 408.7 \\
+256MB STORED & Unbox Remote Stream & 256.00 & 256.00 & 256.00 & 1.00x & 6538 & 328.5 \\
+256MB STORED & Unbox Local In-Place & 256.00 & 256.00 & 287.25 & 1.12x & 6000 & 0.0 \\
+256MB DEFLATED & Unbox Remote Stream (DEFLATED) & 0.87 & 256.00 & 256.00 & 1.00x & 613 & 13.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_disk_amplification.tiff}
+  \caption{Observed peak disk footprint across 256 MB comparative benchmarks and 6 real-time environment simulations.}
+  \label{fig:disk}
+\end{figure}
+
+As shown in Table~\ref{tab:256mb} and Figure~\ref{fig:disk}, Traditional Download+Unzip on the 256 MB \texttt{STORED} dataset required 512.00 MB of peak disk capacity (2.00x amplification). Unbox Remote Stream reduced peak disk consumption to 256.00 MB (1.00x, 50.0\% reduction), while Local In-Place Reverse Truncation peaked at 287.25 MB (1.12x, freeing space after every 32 MB shard). On the 256 MB compressible JSONL \texttt{DEFLATED} dataset (0.87 MB compressed archive), Unbox streamed and decompressed all 256.00 MB in 613 ms with 1.00x peak disk and only 0.99 MB total HTTP traffic.
+
+\begin{table}[htbp]
+\centering
+\caption{Multi-connection HTTP Range scaling (25 Mbps/stream throttle) and six real-time environment simulations.}
+\label{tab:scaling}
+\footnotesize
+\begin{tabular}{@{}p{3.6cm}ccccp{4.0cm}@{}}
+\toprule
+Simulation Scenario / Concurrency & Time & Network Read & Trad. Peak & Unbox Peak & Verified Outcome \\
+ & (ms) & (MB) & (MB) & (MB) & \\
+\midrule
+Thread Scaling: threads=1 & 42979 & 128.00 & 256.00 & 128.00 & 25.0 Mbps \\
+Thread Scaling: threads=2 & 21484 & 128.00 & 256.00 & 128.00 & 50.0 Mbps \\
+Thread Scaling: threads=4 & 11114 & 128.00 & 256.00 & 128.00 & 96.6 Mbps \\
+Thread Scaling: threads=8 & 5366 & 128.00 & 256.00 & 128.00 & 200.1 Mbps \\
+1. 100 Mbps Stream (80 MB ZIP) & 6985 & 80.00 & 160.00 & 80.00 & 0 B archive stored; CRC32 verified=true \\
+2. Dropout \& Chunk Resume (48 MB) & 4329 & 32.00 & 96.00 & 48.00 & Part existed=true; Run2 fetched 32.00 MB of 48 MB; CRC=true \\
+3. Selective Remote (10\% of 100 MB) & 152 & 10.00 & 200.00 & 10.00 & Preview=1.13 KB (10 entries); Saved 90\% network \\
+4. Local ZIP Reverse Truncate (100 MB) & 94 & 0.00 & 200.00 & 110.00 & REVERSE\_TRUNCATE; Freed=100.00 MB; SourceDeleted=true \\
+5. Local TAR.GZ Hole-Punch (80 MB) & 123 & 0.00 & 160.02 & 84.56 & NTFS\_SPARSE\_HOLE\_PUNCH; MidStreamFreed=80.02 MB; Deleted=true \\
+6. Split ZIP.001-.005 Cleanup (50 MB) & 48 & 0.00 & 100.00 & 67.50 & AllPartsDeleted=true; Freed=50.00 MB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_thread_scaling.tiff}
+  \caption{Linear throughput scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-connection throttle.}
+  \label{fig:scale}
+\end{figure}
+
+Under a 25 Mbps per-connection server throttle (Figure~\ref{fig:scale}, Table~\ref{tab:scaling}), aggregate throughput scaled nearly linearly from 25.0 Mbps (1 thread, 42,979 ms) to 50.0 Mbps (2 threads, 21,484 ms), 96.6 Mbps (4 threads, 11,114 ms), and 200.1 Mbps (8 threads, 5,366 ms). In Simulation 2 (mid-stream dropout on a 48 MB \texttt{STORED} entry), resuming from the persisted \texttt{.unbox-part} and \texttt{.unbox-journal} fetched only 32.00 MB rather than restarting from zero. In Simulation 5 (80 MB \texttt{.tar.gz}), querying live NTFS physical allocation via \texttt{GetCompressedFileSize} verified an 84.56 MB physical peak compared to 160.02 MB traditionally, reclaiming 80.02 MB mid-stream. Figure~\ref{fig:ui} illustrates both standalone applications in operation.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_user_interfaces.tiff}
+  \caption{Unbox standalone applications: (a) Desktop Light Mode, (b) Desktop Dark Mode, (c) Remote Entry Picker, and (d) Standalone CLI.}
+  \label{fig:ui}
+\end{figure}
+
+\section{Discussion and Limitations}
+Several operational constraints govern zero-overhead extraction. First, remote random-access indexing for ZIP and 7z requires server support for HTTP 206 Partial Content; when a server ignores \texttt{Range} headers, Unbox falls back cleanly to sequential extraction for ZIP and TAR streams but cannot stream 7z without temporary space. Second, mid-stream sparse hole-punching requires an extent-supporting filesystem (NTFS/ReFS or Linux ext4/xfs/btrfs); \texttt{PreflightAnalyzer} detects exFAT/FAT32 drives and warns users before execution. Third, while RAR4 archives decode natively in Java, proprietary RAR5 containers rely on external \texttt{7z} or \texttt{UnRAR} executables if present on the host system.
+
+\section{Conclusion}
+Unbox demonstrates that combining RFC 9110 HTTP Range streaming, single-pass Central Directory indexing, 16 MB chunked recovery, and OS-level sparse cluster reclamation eliminates the 2x storage amplification inherent to conventional archive workflows. Packaged as independent Java 21 CLI and Desktop deliverables under the MIT license, Unbox provides a practical, crash-safe solution for storage-constrained systems handling multi-gigabyte distributions.
+
+\section*{Acknowledgements}
+The author thanks the open-source contributors behind Apache Commons Compress, Picocli, Spring Boot, FlatLaf, and Java Native Access (JNA).
+
+\begin{thebibliography}{12}
+\bibitem{pkware2020appnote} PKWARE Inc. .ZIP File Format Specification (APPNOTE.TXT). \url{https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT}. Accessed December 8, 2026.
+\bibitem{rfc9110} Fielding RT, Nottingham M, Reschke J. HTTP Semantics (RFC 9110). Internet Engineering Task Force (IETF); 2022. doi:10.17487/RFC9110.
+\bibitem{unziphttp} Pw S. unzip-http: Remote ZIP Extraction via HTTP Range Requests. GitHub. \url{https://github.com/saulpw/unzip-http}. Accessed December 8, 2026.
+\bibitem{remotezip} gtsystem. python-remotezip: Access ZIP Archives over HTTP Range Requests. GitHub. \url{https://github.com/gtsystem/python-remotezip}. Accessed December 8, 2026.
+\bibitem{zipwire} Heimes C. zipwire: Async and Sync Remote ZIP Reader. GitHub. \url{https://github.com/tiran/zipwire}. Accessed December 8, 2026.
+\bibitem{unziphttpgo} unzip-http-go. Lightweight Go CLI for Remote ZIP Extraction. GitHub. \url{https://github.com/unzip-http-go}. Accessed December 8, 2026.
+\bibitem{streamunzip} Chisnall M. stream-unzip: Python Library for Streaming ZIP Decompression. PyPI. \url{https://pypi.org/project/stream-unzip/}. Accessed December 8, 2026.
+\bibitem{archivemount} Andrejow T, et al. archivemount: FUSE Filesystem for Mounting Archives. Linux FUSE Project; 2020.
+\bibitem{knespel2023rapidgzip} Knespel M, Brunst H. Rapidgzip: Parallel Decompression and Seeking in Gzip Files Using Cache Prefetching. Proc 32nd ACM Int Symp High-Perform Parallel Distrib Comput (HPDC '23). 2023. doi:10.1145/3588195.3592992.
+\bibitem{msftsparse} Microsoft Corporation. Sparse Files and FSCTL\_SET\_ZERO\_DATA (Win32 File Management API). Microsoft Learn. \url{https://learn.microsoft.com/en-us/windows/win32/fileio/sparse-files}. Accessed December 8, 2026.
+\bibitem{polarstore} PolarStore Authors. Cloud-Native Sparse Block Compression Storage Engine. arXiv preprint. 2025.
+\bibitem{hatchzip} Bavadiya Y. HatchZip: Cross-Platform In-Place Archive Extractor. GitHub. \url{https://github.com/xevrion/hatchzip}. Accessed December 8, 2026.
+\end{thebibliography}
+
+\section*{Figure Legends}
+\begin{itemize}
+  \item \textbf{Figure 1.} Modular software architecture of Unbox showing compile-time code sharing across standalone CLI and Desktop deliverables.
+  \item \textbf{Figure 2.} Observed peak disk footprint across 256 MB comparative benchmarks and 6 real-time environment simulations.
+  \item \textbf{Figure 3.} Linear throughput scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-connection throttle.
+  \item \textbf{Figure 4.} Unbox standalone applications: (a) Desktop Light Mode, (b) Desktop Dark Mode, (c) Remote Entry Picker, and (d) Standalone CLI.
+\end{itemize}
+
+\end{document}
