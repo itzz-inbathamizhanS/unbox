@@ -15,20 +15,31 @@ import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
 import org.apache.commons.compress.archivers.zip.ZipFile;
 
+import java.io.BufferedInputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
+import java.util.zip.ZipEntry;
 
 /**
  * Handles ZIP archives for both remote HTTP Range streaming (including parallel Virtual Threads
@@ -78,6 +89,17 @@ final class ZipHandler {
         }
     }
 
+    private record RemoteZipEntryPlan(
+            String name,
+            long uncompressedSize,
+            long compressedSize,
+            int method,
+            boolean directory,
+            boolean encrypted,
+            long localHeaderOffset
+    ) {
+    }
+
     static void extractRemoteIndexed(
             HttpRangeClient client,
             URI uri,
@@ -88,108 +110,270 @@ final class ZipHandler {
             Path journalPath,
             UnboxJournal journal
     ) throws IOException {
-        List<ArchiveEntryInfo> allEntries;
-        try (HttpRangeSeekableChannel indexChannel = new HttpRangeSeekableChannel(client, uri, options.headers(), contentLength)) {
-            allEntries = listSeekable(indexChannel);
+        List<RemoteZipEntryPlan> plans = new ArrayList<>();
+        try (HttpRangeSeekableChannel indexChannel = new HttpRangeSeekableChannel(client, uri, options.headers(), contentLength);
+             ZipFile zipFile = ZipFile.builder().setSeekableByteChannel(indexChannel).setIgnoreLocalFileHeader(true).get()) {
+            Enumeration<ZipArchiveEntry> en = zipFile.getEntries();
+            while (en.hasMoreElements()) {
+                ZipArchiveEntry e = en.nextElement();
+                if (!ExtractionSupport.isSelected(e.getName(), options.selectedEntries())) {
+                    continue;
+                }
+                if (journal != null && journal.completedEntries.contains(e.getName())) {
+                    continue;
+                }
+                plans.add(new RemoteZipEntryPlan(
+                        e.getName(),
+                        Math.max(0L, e.getSize()),
+                        Math.max(0L, e.getCompressedSize()),
+                        e.getMethod(),
+                        e.isDirectory(),
+                        e.getGeneralPurposeBit().usesEncryption(),
+                        e.getLocalHeaderOffset()
+                ));
+            }
         }
 
-        List<ArchiveEntryInfo> targets = allEntries.stream()
-                .filter(e -> ExtractionSupport.isSelected(e.name(), options.selectedEntries()))
-                .filter(e -> journal == null || !journal.completedEntries.contains(e.name()))
-                .toList();
-
-        long expectedBytes = targets.stream().mapToLong(ArchiveEntryInfo::safeUncompressedSize).sum();
-        reporter.setTotals(expectedBytes, targets.size());
+        long expectedBytes = plans.stream().filter(p -> !p.directory()).mapToLong(RemoteZipEntryPlan::uncompressedSize).sum();
+        reporter.setTotals(expectedBytes, plans.size());
         if (journal != null) {
             journal.totalBytesExpected = expectedBytes;
         }
 
         // First create any directories
-        for (ArchiveEntryInfo e : targets) {
-            if (e.directory()) {
-                Files.createDirectories(UnboxUtils.safeResolve(options.outputDir(), e.name()));
-                ExtractionSupport.recordEntryDone(journalPath, journal, e.name(), 0L);
-                reporter.incrementEntriesDone(e.name(), "Created directory " + e.name());
+        for (RemoteZipEntryPlan p : plans) {
+            if (control != null) control.checkpoint();
+            if (p.directory()) {
+                Files.createDirectories(UnboxUtils.safeResolve(options.outputDir(), p.name()));
+                ExtractionSupport.recordEntryDone(journalPath, journal, p.name(), 0L);
+                reporter.incrementEntriesDone(p.name(), "Created directory " + p.name());
             }
         }
 
-        List<ArchiveEntryInfo> fileTargets = targets.stream().filter(e -> !e.directory()).toList();
-        int threads = Math.min(options.threads(), Math.max(1, fileTargets.size()));
-
-        if (threads <= 1) {
-            try (HttpRangeSeekableChannel dataChannel = new HttpRangeSeekableChannel(client, uri, options.headers(), contentLength, 1024 * 1024, 16);
-                 ZipFile zipFile = ZipFile.builder().setSeekableByteChannel(dataChannel).setIgnoreLocalFileHeader(true).get()) {
-                for (ArchiveEntryInfo info : fileTargets) {
-                    extractOneRemoteEntry(zipFile, info, options, reporter, control, journalPath, journal, contentLength);
-                }
-            }
+        List<RemoteZipEntryPlan> fileTargets = plans.stream().filter(p -> !p.directory()).toList();
+        if (fileTargets.isEmpty()) {
             return;
         }
 
-        // Parallel Virtual-Thread extraction: each worker gets its own lightweight Range channel
+        int threads = Math.max(1, options.threads());
+        // Split into large STORED entries (which use multi-connection chunk streaming on their own) and normal entries
+        long multiChunkThreshold = 32L * 1024L * 1024L;
+
         AtomicReference<Throwable> failure = new AtomicReference<>();
+        List<Future<?>> futures = new ArrayList<>();
+
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             var semaphore = new java.util.concurrent.Semaphore(threads);
-            List<Future<?>> futures = new ArrayList<>();
-            for (ArchiveEntryInfo info : fileTargets) {
-                futures.add(pool.submit(() -> {
-                    semaphore.acquire();
-                    try (HttpRangeSeekableChannel workerChannel = new HttpRangeSeekableChannel(client, uri, options.headers(), contentLength, 1024 * 1024, 8);
-                         ZipFile zipFile = ZipFile.builder().setSeekableByteChannel(workerChannel).setIgnoreLocalFileHeader(true).get()) {
-                        extractOneRemoteEntry(zipFile, info, options, reporter, control, journalPath, journal, contentLength);
-                    } finally {
-                        semaphore.release();
+            for (RemoteZipEntryPlan plan : fileTargets) {
+                if (control != null && control.isCancelled()) {
+                    throw new CancellationException("Job cancelled by user");
+                }
+                if (plan.method() == ZipEntry.STORED && plan.compressedSize() >= multiChunkThreshold && threads > 1) {
+                    // Stream huge STORED files at full wire speed using parallel HTTP Range chunks directly into FileChannel
+                    try {
+                        streamLargeStoredEntryParallel(client, uri, plan, threads, options, reporter, control, journalPath, journal, contentLength);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        if (control != null && control.isCancelled()) {
+                            throw new CancellationException("Job cancelled by user");
+                        }
+                        throw new IOException("Interrupted during parallel stream", ie);
                     }
-                    return null;
-                }));
+                } else {
+                    futures.add(pool.submit(() -> {
+                        semaphore.acquire();
+                        try (Closeable threadReg = control != null ? control.registerThread() : () -> {}) {
+                            if (control != null) control.checkpoint();
+                            streamSingleRemoteEntry(client, uri, plan, options, reporter, control, journalPath, journal, contentLength);
+                        } finally {
+                            semaphore.release();
+                        }
+                        return null;
+                    }));
+                }
             }
+
             for (Future<?> f : futures) {
+                if (control != null && control.isCancelled()) {
+                    for (Future<?> rem : futures) rem.cancel(true);
+                    throw new CancellationException("Job cancelled by user");
+                }
                 try {
                     f.get();
+                } catch (CancellationException ce) {
+                    for (Future<?> rem : futures) rem.cancel(true);
+                    throw ce;
                 } catch (Exception ex) {
-                    failure.compareAndSet(null, ex.getCause() != null ? ex.getCause() : ex);
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    failure.compareAndSet(null, cause);
+                    for (Future<?> rem : futures) rem.cancel(true);
+                    break;
                 }
             }
         }
+
+        if (control != null && control.isCancelled()) {
+            throw new CancellationException("Job cancelled by user");
+        }
         if (failure.get() != null) {
-            if (failure.get() instanceof IOException io) {
-                throw io;
-            }
-            throw new IOException("Parallel ZIP stream extraction failed", failure.get());
+            if (failure.get() instanceof CancellationException ce) throw ce;
+            if (failure.get() instanceof IOException io) throw io;
+            throw new IOException("Remote ZIP stream extraction failed: " + failure.get().getMessage(), failure.get());
         }
     }
 
-    private static void extractOneRemoteEntry(
-            ZipFile zipFile,
-            ArchiveEntryInfo info,
+    private static long resolveRemoteDataOffset(
+            HttpRangeClient client,
+            URI uri,
+            Map<String, String> headers,
+            long localHeaderOffset
+    ) throws IOException, InterruptedException {
+        byte[] lfh = client.readRange(uri, headers, localHeaderOffset, 30);
+        if (lfh.length < 30 || lfh[0] != 'P' || lfh[1] != 'K' || lfh[2] != 3 || lfh[3] != 4) {
+            throw new IOException("Invalid ZIP Local File Header at offset " + localHeaderOffset);
+        }
+        ByteBuffer bb = ByteBuffer.wrap(lfh).order(ByteOrder.LITTLE_ENDIAN);
+        int fileNameLen = Short.toUnsignedInt(bb.getShort(26));
+        int extraLen = Short.toUnsignedInt(bb.getShort(28));
+        return localHeaderOffset + 30L + fileNameLen + extraLen;
+    }
+
+    private static void streamSingleRemoteEntry(
+            HttpRangeClient client,
+            URI uri,
+            RemoteZipEntryPlan plan,
             UnboxOptions options,
             ExtractionSupport.ProgressReporter reporter,
             JobControl control,
             Path journalPath,
             UnboxJournal journal,
             long archiveSize
-    ) throws IOException {
-        if (control != null) {
-            control.checkpoint();
+    ) throws IOException, InterruptedException {
+        if (control != null) control.checkpoint();
+        if (plan.encrypted()) {
+            throw new IOException("Encrypted remote ZIP entry '" + plan.name() + "' requires local extraction with password.");
         }
-        ZipArchiveEntry entry = zipFile.getEntry(info.name());
-        if (entry == null) {
+        Path target = UnboxUtils.safeResolve(options.outputDir(), plan.name());
+        if (plan.compressedSize() == 0) {
+            if (target.getParent() != null) Files.createDirectories(target.getParent());
+            Files.write(target, new byte[0]);
+            ExtractionSupport.recordEntryDone(journalPath, journal, plan.name(), archiveSize);
+            reporter.incrementEntriesDone(plan.name(), "Streamed " + plan.name());
             return;
         }
-        if (entry.getGeneralPurposeBit().usesEncryption()) {
-            throw new IOException("Encrypted remote ZIP entry '" + info.name() + "' requires password-capable local mode or non-encrypted stream.");
-        }
-        Path target = UnboxUtils.safeResolve(options.outputDir(), entry.getName());
+
+        long dataOffset = resolveRemoteDataOffset(client, uri, options.headers(), plan.localHeaderOffset());
         reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
-        try (InputStream in = zipFile.getInputStream(entry)) {
-            ExtractionSupport.copyStream(in, target, control, null, reporter, entry.getName());
+
+        if (plan.method() == ZipEntry.STORED) {
+            try (InputStream raw = client.openStreamRange(uri, options.headers(), dataOffset, plan.compressedSize());
+                 Closeable reg = control != null ? control.registerStream(raw) : () -> {}) {
+                ExtractionSupport.copyStream(raw, target, control, null, reporter, plan.name());
+            }
+        } else if (plan.method() == ZipEntry.DEFLATED) {
+            Inflater inflater = new Inflater(true);
+            try (InputStream raw = client.openStreamRange(uri, options.headers(), dataOffset, plan.compressedSize());
+                 Closeable reg = control != null ? control.registerStream(raw) : () -> {};
+                 InputStream inf = new InflaterInputStream(new BufferedInputStream(raw, 256 * 1024), inflater, 256 * 1024)) {
+                ExtractionSupport.copyStream(inf, target, control, null, reporter, plan.name());
+            } finally {
+                inflater.end();
+            }
+        } else {
+            // Fallback for rare ZIP methods (e.g. BZIP2, LZMA, Deflate64)
+            try (HttpRangeSeekableChannel ch = new HttpRangeSeekableChannel(client, uri, options.headers(), archiveSize, 1024 * 1024, 16);
+                 ZipFile zf = ZipFile.builder().setSeekableByteChannel(ch).setIgnoreLocalFileHeader(true).get();
+                 InputStream in = zf.getInputStream(zf.getEntry(plan.name()));
+                 Closeable reg = control != null ? control.registerStream(in) : () -> {}) {
+                ExtractionSupport.copyStream(in, target, control, null, reporter, plan.name());
+            }
         }
+
         reporter.setArchiveBytesFreedOrSkipped(archiveSize);
         if (journal != null) {
             journal.bytesExtracted = reporter.getBytesExtracted();
         }
-        ExtractionSupport.recordEntryDone(journalPath, journal, entry.getName(), archiveSize);
-        reporter.incrementEntriesDone(entry.getName(), "Streamed " + entry.getName());
+        ExtractionSupport.recordEntryDone(journalPath, journal, plan.name(), archiveSize);
+        reporter.incrementEntriesDone(plan.name(), "Streamed " + plan.name());
+    }
+
+    private static void streamLargeStoredEntryParallel(
+            HttpRangeClient client,
+            URI uri,
+            RemoteZipEntryPlan plan,
+            int threads,
+            UnboxOptions options,
+            ExtractionSupport.ProgressReporter reporter,
+            JobControl control,
+            Path journalPath,
+            UnboxJournal journal,
+            long archiveSize
+    ) throws IOException, InterruptedException {
+        if (control != null) control.checkpoint();
+        long dataOffset = resolveRemoteDataOffset(client, uri, options.headers(), plan.localHeaderOffset());
+        Path target = UnboxUtils.safeResolve(options.outputDir(), plan.name());
+        if (target.getParent() != null) Files.createDirectories(target.getParent());
+
+        long totalLen = plan.compressedSize();
+        long chunkSize = Math.max(16L * 1024L * 1024L, (totalLen + threads - 1) / threads);
+        List<long[]> ranges = new ArrayList<>();
+        for (long off = 0; off < totalLen; off += chunkSize) {
+            ranges.add(new long[]{off, Math.min(chunkSize, totalLen - off)});
+        }
+
+        reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
+        try (FileChannel outChannel = FileChannel.open(target,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+             ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<?>> chunkFutures = new ArrayList<>();
+            for (long[] r : ranges) {
+                long relOffset = r[0];
+                long len = r[1];
+                chunkFutures.add(pool.submit(() -> {
+                    try (Closeable threadReg = control != null ? control.registerThread() : () -> {};
+                         InputStream raw = client.openStreamRange(uri, options.headers(), dataOffset + relOffset, len);
+                         Closeable streamReg = control != null ? control.registerStream(raw) : () -> {}) {
+                        byte[] buf = new byte[256 * 1024];
+                        long pos = relOffset;
+                        int n;
+                        while ((n = raw.read(buf)) != -1) {
+                            if (control != null) control.checkpoint();
+                            ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
+                            while (bb.hasRemaining()) {
+                                pos += outChannel.write(bb, pos);
+                            }
+                            reporter.addBytes(n, plan.name());
+                        }
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> f : chunkFutures) {
+                if (control != null && control.isCancelled()) {
+                    for (Future<?> rem : chunkFutures) rem.cancel(true);
+                    throw new CancellationException("Job cancelled by user");
+                }
+                try {
+                    f.get();
+                } catch (CancellationException ce) {
+                    for (Future<?> rem : chunkFutures) rem.cancel(true);
+                    throw ce;
+                } catch (Exception ex) {
+                    for (Future<?> rem : chunkFutures) rem.cancel(true);
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    if (cause instanceof IOException io) throw io;
+                    throw new IOException("Parallel chunk stream failed: " + cause.getMessage(), cause);
+                }
+            }
+            outChannel.force(false);
+        }
+
+        reporter.setArchiveBytesFreedOrSkipped(archiveSize);
+        if (journal != null) {
+            journal.bytesExtracted = reporter.getBytesExtracted();
+        }
+        ExtractionSupport.recordEntryDone(journalPath, journal, plan.name(), archiveSize);
+        reporter.incrementEntriesDone(plan.name(), "Streamed " + plan.name());
     }
 
     static void extractRemoteSequential(

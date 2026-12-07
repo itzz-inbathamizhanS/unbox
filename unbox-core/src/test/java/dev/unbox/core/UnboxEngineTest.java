@@ -29,6 +29,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -182,6 +184,46 @@ class UnboxEngineTest {
         assertFalse(Files.exists(p1));
         assertFalse(Files.exists(p2));
         assertEquals("Second".repeat(500), Files.readString(outSplit.resolve("part2.txt")));
+    }
+
+    @Test
+    void streamsStoredRemoteZipAndCancelsImmediately() throws Exception {
+        byte[] payload = "STORED-DATA-1234567890".repeat(2500).getBytes(StandardCharsets.UTF_8);
+        CRC32 crc = new CRC32();
+        crc.update(payload);
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(baos)) {
+            ZipEntry entry = new ZipEntry("stored/big.dat");
+            entry.setMethod(ZipEntry.STORED);
+            entry.setSize(payload.length);
+            entry.setCompressedSize(payload.length);
+            entry.setCrc(crc.getValue());
+            zos.putNextEntry(entry);
+            zos.write(payload);
+            zos.closeEntry();
+        }
+
+        HttpServer server = startRangeServer("/stored.zip", baos.toByteArray(), true);
+        try {
+            URI uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/stored.zip");
+            UnboxEngine engine = new UnboxEngine();
+            Path out = tempDir.resolve("stored-out");
+
+            UnboxResult res = engine.extractRemote(uri, UnboxOptions.builder(out).threads(4).build(),
+                    ProgressSnapshot.Listener.noop(), new JobControl());
+            assertTrue(res.success());
+            assertArrayEquals(payload, Files.readAllBytes(out.resolve("stored/big.dat")));
+
+            // Pre-cancelled / mid-flight cancel must abort immediately with CancellationException
+            JobControl cancelControl = new JobControl();
+            cancelControl.cancel();
+            assertThrows(CancellationException.class, () ->
+                    engine.extractRemote(uri, UnboxOptions.builder(tempDir.resolve("cancel-out")).build(),
+                            ProgressSnapshot.Listener.noop(), cancelControl));
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static byte[] buildSampleZip(String name1, String body1, String name2, String body2) throws IOException {

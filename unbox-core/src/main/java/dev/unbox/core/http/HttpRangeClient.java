@@ -118,10 +118,22 @@ public class HttpRangeClient {
     }
 
     public InputStream openStream(URI uri, Map<String, String> headers, long startOffset) throws IOException, InterruptedException {
+        return openStreamRange(uri, headers, startOffset, -1L);
+    }
+
+    /**
+     * Opens a continuous HTTP stream over [startOffset, endOffsetInclusive] (or to EOF when length <= 0).
+     */
+    public InputStream openStreamRange(URI uri, Map<String, String> headers, long startOffset, long length) throws IOException, InterruptedException {
         HttpRequest.Builder req = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(60))
                 .GET();
-        if (startOffset > 0) {
+        if (startOffset > 0 && length > 0) {
+            long end = startOffset + length - 1;
+            req.header("Range", "bytes=" + startOffset + "-" + end);
+        } else if (startOffset == 0 && length > 0) {
+            req.header("Range", "bytes=0-" + (length - 1));
+        } else if (startOffset > 0) {
             req.header("Range", "bytes=" + startOffset + "-");
         }
         applyHeaders(req, headers);
@@ -130,6 +142,10 @@ public class HttpRangeClient {
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
             resp.body().close();
             throw new IOException("HTTP stream request failed with status " + resp.statusCode() + " for " + uri);
+        }
+        if (startOffset > 0 && resp.statusCode() == 200) {
+            resp.body().close();
+            throw new IOException("Server ignored HTTP Range request (returned 200 OK)");
         }
         return resp.body();
     }

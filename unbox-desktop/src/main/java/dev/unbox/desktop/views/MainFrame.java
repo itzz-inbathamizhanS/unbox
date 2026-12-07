@@ -43,8 +43,11 @@ import java.awt.dnd.DropTargetDropEvent;
 import java.io.File;
 import java.net.URI;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Main Unbox Desktop window featuring URL stream-unpacking, drag-and-drop local shrinking,
@@ -61,6 +64,9 @@ public class MainFrame extends JFrame {
     private final JLabel freeSpaceBadge = new JLabel();
     private final JLabel preflightLabel = new JLabel("Paste a download URL or drop a local archive (.zip, .7z, .rar, .tar.*, .001).");
     private final JPanel jobsListPanel = new JPanel();
+    private final Map<String, JobRowView> jobRows = new LinkedHashMap<>();
+    private final AtomicBoolean uiRefreshQueued = new AtomicBoolean(false);
+    private JLabel emptyQueueLabel;
 
     public MainFrame(UnboxJobService jobService) {
         this.jobService = jobService;
@@ -72,7 +78,16 @@ public class MainFrame extends JFrame {
 
         buildUi();
         refreshDiskSpaceBadge();
-        jobService.addChangeListener(() -> SwingUtilities.invokeLater(this::refreshJobsPanel));
+        jobService.addChangeListener(this::scheduleJobsRefresh);
+    }
+
+    private void scheduleJobsRefresh() {
+        if (uiRefreshQueued.compareAndSet(false, true)) {
+            SwingUtilities.invokeLater(() -> {
+                uiRefreshQueued.set(false);
+                refreshJobsPanel();
+            });
+        }
     }
 
     private void buildUi() {
@@ -121,6 +136,7 @@ public class MainFrame extends JFrame {
         JToggleButton themeBtn = new JToggleButton(UnboxTheme.isDarkMode() ? "Light Mode" : "Dark Mode", UnboxTheme.isDarkMode());
         themeBtn.addActionListener(e -> {
             UnboxTheme.apply(themeBtn.isSelected());
+            jobRows.clear();
             SwingUtilities.updateComponentTreeUI(this);
             buildUi();
             refreshDiskSpaceBadge();
@@ -239,77 +255,121 @@ public class MainFrame extends JFrame {
     }
 
     private void refreshJobsPanel() {
-        jobsListPanel.removeAll();
         List<UnboxJobService.UnboxJob> jobs = jobService.getJobs();
         if (jobs.isEmpty()) {
-            JLabel empty = new JLabel("No jobs yet. Paste a link or drop a file above and click 'Unbox Now'.");
-            empty.setForeground(UnboxTheme.muted());
-            empty.setBorder(BorderFactory.createEmptyBorder(18, 6, 18, 6));
-            jobsListPanel.add(empty);
-        } else {
-            for (UnboxJobService.UnboxJob job : jobs) {
-                jobsListPanel.add(buildJobRow(job));
-                jobsListPanel.add(Box.createVerticalStrut(10));
+            if (emptyQueueLabel == null) {
+                jobsListPanel.removeAll();
+                emptyQueueLabel = new JLabel("No jobs yet. Paste a link or drop a file above and click 'Unbox Now'.");
+                emptyQueueLabel.setForeground(UnboxTheme.muted());
+                emptyQueueLabel.setBorder(BorderFactory.createEmptyBorder(18, 6, 18, 6));
+                jobsListPanel.add(emptyQueueLabel);
+                jobsListPanel.revalidate();
+                jobsListPanel.repaint();
             }
+            refreshDiskSpaceBadge();
+            return;
         }
-        jobsListPanel.revalidate();
+
+        if (emptyQueueLabel != null) {
+            jobsListPanel.remove(emptyQueueLabel);
+            emptyQueueLabel = null;
+        }
+
+        boolean addedNew = false;
+        for (UnboxJobService.UnboxJob job : jobs) {
+            JobRowView row = jobRows.get(job.id);
+            if (row == null) {
+                row = new JobRowView(job);
+                jobRows.put(job.id, row);
+                jobsListPanel.add(row.panel, 0);
+                addedNew = true;
+            }
+            row.update(job);
+        }
+
+        if (addedNew) {
+            jobsListPanel.revalidate();
+        }
         jobsListPanel.repaint();
         refreshDiskSpaceBadge();
     }
 
-    private JPanel buildJobRow(UnboxJobService.UnboxJob job) {
-        JPanel row = new JPanel(new BorderLayout(10, 6));
-        row.setBackground(UnboxTheme.bg());
-        row.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(UnboxTheme.border(), 1, true),
-                BorderFactory.createEmptyBorder(10, 12, 10, 12)
-        ));
-        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 110));
+    private final class JobRowView {
+        final JPanel panel = new JPanel(new BorderLayout(10, 6));
+        final JLabel titleLabel;
+        final JLabel badgeLabel = new JLabel();
+        final JProgressBar bar = new JProgressBar(0, 1000);
+        final JLabel msgLabel = new JLabel();
+        final JPanel buttonsPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        final JButton pauseBtn = UnboxTheme.secondaryButton("Pause");
+        final JButton cancelBtn = UnboxTheme.secondaryButton("Cancel");
 
-        ProgressSnapshot p = job.progress;
-        JPanel top = new JPanel(new BorderLayout());
-        top.setOpaque(false);
-        JLabel title = new JLabel(job.title);
-        title.setFont(new Font("Segoe UI", Font.BOLD, 13));
-        JLabel badge = new JLabel(p.phase().name() + "  |  Saved/Freed: " + UnboxUtils.formatBytes(p.archiveBytesFreedOrSkipped()));
-        badge.setForeground(p.phase() == ProgressSnapshot.Phase.COMPLETED ? UnboxTheme.SUCCESS_GREEN : UnboxTheme.EOSINE_PINK);
-        badge.setFont(new Font("Segoe UI", Font.BOLD, 12));
-        top.add(title, BorderLayout.WEST);
-        top.add(badge, BorderLayout.EAST);
+        JobRowView(UnboxJobService.UnboxJob job) {
+            panel.setBackground(UnboxTheme.bg());
+            panel.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createEmptyBorder(0, 0, 10, 0),
+                    BorderFactory.createCompoundBorder(
+                            BorderFactory.createLineBorder(UnboxTheme.border(), 1, true),
+                            BorderFactory.createEmptyBorder(10, 12, 10, 12)
+                    )
+            ));
+            panel.setMaximumSize(new Dimension(Integer.MAX_VALUE, 128));
 
-        JProgressBar bar = new JProgressBar(0, 1000);
-        bar.setValue((int) Math.round(p.percent() * 10.0));
-        bar.setStringPainted(true);
-        bar.setString(String.format("%.1f%%  (%s / %s)  •  %s/s",
-                p.percent(),
-                UnboxUtils.formatBytes(p.bytesExtracted()),
-                p.totalBytesExpected() > 0 ? UnboxUtils.formatBytes(p.totalBytesExpected()) : "?",
-                UnboxUtils.formatBytes(p.bytesPerSecond())));
+            JPanel top = new JPanel(new BorderLayout());
+            top.setOpaque(false);
+            titleLabel = new JLabel(job.title);
+            titleLabel.setFont(new Font("Segoe UI", Font.BOLD, 13));
+            badgeLabel.setFont(new Font("Segoe UI", Font.BOLD, 12));
+            top.add(titleLabel, BorderLayout.WEST);
+            top.add(badgeLabel, BorderLayout.EAST);
 
-        JPanel bottom = new JPanel(new BorderLayout());
-        bottom.setOpaque(false);
-        JLabel msg = new JLabel(job.error != null ? "Error: " + job.error : p.message());
-        msg.setForeground(job.error != null ? Color.RED : UnboxTheme.muted());
-        bottom.add(msg, BorderLayout.WEST);
+            bar.setStringPainted(true);
 
-        if (p.phase() != ProgressSnapshot.Phase.COMPLETED
-                && p.phase() != ProgressSnapshot.Phase.FAILED
-                && p.phase() != ProgressSnapshot.Phase.CANCELLED) {
-            JPanel btns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
-            btns.setOpaque(false);
-            JButton pauseBtn = UnboxTheme.secondaryButton(job.control.isPaused() ? "Resume" : "Pause");
+            JPanel bottom = new JPanel(new BorderLayout());
+            bottom.setOpaque(false);
+            bottom.add(msgLabel, BorderLayout.WEST);
+
+            buttonsPanel.setOpaque(false);
             pauseBtn.addActionListener(e -> jobService.togglePause(job));
-            JButton cancelBtn = UnboxTheme.secondaryButton("Cancel");
             cancelBtn.addActionListener(e -> jobService.cancel(job));
-            btns.add(pauseBtn);
-            btns.add(cancelBtn);
-            bottom.add(btns, BorderLayout.EAST);
+            buttonsPanel.add(pauseBtn);
+            buttonsPanel.add(cancelBtn);
+            bottom.add(buttonsPanel, BorderLayout.EAST);
+
+            panel.add(top, BorderLayout.NORTH);
+            panel.add(bar, BorderLayout.CENTER);
+            panel.add(bottom, BorderLayout.SOUTH);
         }
 
-        row.add(top, BorderLayout.NORTH);
-        row.add(bar, BorderLayout.CENTER);
-        row.add(bottom, BorderLayout.SOUTH);
-        return row;
+        void update(UnboxJobService.UnboxJob job) {
+            ProgressSnapshot p = job.progress;
+            badgeLabel.setText(p.phase().name() + "  |  Saved/Freed: " + UnboxUtils.formatBytes(p.archiveBytesFreedOrSkipped()));
+            badgeLabel.setForeground(switch (p.phase()) {
+                case COMPLETED -> UnboxTheme.SUCCESS_GREEN;
+                case FAILED, CANCELLED -> Color.RED;
+                default -> UnboxTheme.EOSINE_PINK;
+            });
+
+            bar.setValue((int) Math.round(p.percent() * 10.0));
+            bar.setString(String.format("%.1f%%  (%s / %s)  •  %s/s",
+                    p.percent(),
+                    UnboxUtils.formatBytes(p.bytesExtracted()),
+                    p.totalBytesExpected() > 0 ? UnboxUtils.formatBytes(p.totalBytesExpected()) : "?",
+                    UnboxUtils.formatBytes(p.bytesPerSecond())));
+
+            String text = job.error != null ? "Error: " + job.error : p.message();
+            if (text != null && text.length() > 70) {
+                text = text.substring(0, 67) + "...";
+            }
+            msgLabel.setText(text == null ? "" : text);
+            msgLabel.setForeground(job.error != null ? Color.RED : UnboxTheme.muted());
+
+            boolean active = p.phase() != ProgressSnapshot.Phase.COMPLETED
+                    && p.phase() != ProgressSnapshot.Phase.FAILED
+                    && p.phase() != ProgressSnapshot.Phase.CANCELLED;
+            buttonsPanel.setVisible(active);
+            pauseBtn.setText(job.control.isPaused() ? "Resume" : "Pause");
+        }
     }
 
     private void runSpaceCheck() {

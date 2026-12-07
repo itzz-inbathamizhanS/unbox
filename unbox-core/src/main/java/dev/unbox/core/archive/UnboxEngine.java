@@ -170,8 +170,10 @@ public class UnboxEngine {
                     "Stream-extracted directly to " + options.outputDir() + " (0 bytes archive saved)"
             );
         } catch (Exception ex) {
-            reporter.setPhase(ProgressSnapshot.Phase.FAILED);
-            reporter.emitNow("", ex.getMessage());
+            boolean wasCancelled = (ex instanceof java.util.concurrent.CancellationException)
+                    || (control != null && control.isCancelled());
+            reporter.setPhase(wasCancelled ? ProgressSnapshot.Phase.CANCELLED : ProgressSnapshot.Phase.FAILED);
+            reporter.emitNow("", wasCancelled ? "Cancelled by user" : ex.getMessage());
             throw ex;
         }
     }
@@ -329,8 +331,10 @@ public class UnboxEngine {
                     "Extracted " + reporter.getEntriesDone() + " entries (" + UnboxUtils.formatBytes(reporter.getBytesExtracted()) + ")"
             );
         } catch (Exception ex) {
-            reporter.setPhase(ProgressSnapshot.Phase.FAILED);
-            reporter.emitNow("", ex.getMessage());
+            boolean wasCancelled = (ex instanceof java.util.concurrent.CancellationException)
+                    || (control != null && control.isCancelled());
+            reporter.setPhase(wasCancelled ? ProgressSnapshot.Phase.CANCELLED : ProgressSnapshot.Phase.FAILED);
+            reporter.emitNow("", wasCancelled ? "Cancelled by user" : ex.getMessage());
             throw ex;
         }
     }

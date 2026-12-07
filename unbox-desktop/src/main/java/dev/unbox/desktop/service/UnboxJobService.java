@@ -40,6 +40,7 @@ public class UnboxJobService {
         public volatile ProgressSnapshot progress = new ProgressSnapshot(
                 ProgressSnapshot.Phase.PROBING, "", 0, -1, 0, 0, 0, 0, "Queued..."
         );
+        public volatile java.util.concurrent.Future<?> future;
         public volatile UnboxResult result;
         public volatile String error;
 
@@ -85,16 +86,17 @@ public class UnboxJobService {
         jobs.add(0, job);
         notifyChanged();
 
-        executor.submit(() -> {
+        job.future = executor.submit(() -> {
             try {
                 job.result = engine.extractRemote(uri, options, snap -> {
                     job.progress = snap;
                     notifyChanged();
                 }, job.control);
             } catch (Exception e) {
-                job.error = e.getMessage();
+                boolean cancelled = job.control.isCancelled() || e instanceof java.util.concurrent.CancellationException;
+                job.error = cancelled ? null : e.getMessage();
                 job.progress = new ProgressSnapshot(
-                        job.control.isCancelled() ? ProgressSnapshot.Phase.CANCELLED : ProgressSnapshot.Phase.FAILED,
+                        cancelled ? ProgressSnapshot.Phase.CANCELLED : ProgressSnapshot.Phase.FAILED,
                         job.progress.currentEntry(),
                         job.progress.bytesExtracted(),
                         job.progress.totalBytesExpected(),
@@ -102,7 +104,7 @@ public class UnboxJobService {
                         job.progress.entriesDone(),
                         job.progress.totalEntries(),
                         0,
-                        e.getMessage()
+                        cancelled ? "Cancelled" : e.getMessage()
                 );
             } finally {
                 notifyChanged();
@@ -116,16 +118,17 @@ public class UnboxJobService {
         jobs.add(0, job);
         notifyChanged();
 
-        executor.submit(() -> {
+        job.future = executor.submit(() -> {
             try {
                 job.result = engine.extractLocalInPlace(archive, options, snap -> {
                     job.progress = snap;
                     notifyChanged();
                 }, job.control);
             } catch (Exception e) {
-                job.error = e.getMessage();
+                boolean cancelled = job.control.isCancelled() || e instanceof java.util.concurrent.CancellationException;
+                job.error = cancelled ? null : e.getMessage();
                 job.progress = new ProgressSnapshot(
-                        job.control.isCancelled() ? ProgressSnapshot.Phase.CANCELLED : ProgressSnapshot.Phase.FAILED,
+                        cancelled ? ProgressSnapshot.Phase.CANCELLED : ProgressSnapshot.Phase.FAILED,
                         job.progress.currentEntry(),
                         job.progress.bytesExtracted(),
                         job.progress.totalBytesExpected(),
@@ -133,7 +136,7 @@ public class UnboxJobService {
                         job.progress.entriesDone(),
                         job.progress.totalEntries(),
                         0,
-                        e.getMessage()
+                        cancelled ? "Cancelled" : e.getMessage()
                 );
             } finally {
                 notifyChanged();
@@ -164,6 +167,20 @@ public class UnboxJobService {
 
     public void cancel(UnboxJob job) {
         job.control.cancel();
+        if (job.future != null) {
+            job.future.cancel(true);
+        }
+        job.progress = new ProgressSnapshot(
+                ProgressSnapshot.Phase.CANCELLED,
+                job.progress.currentEntry(),
+                job.progress.bytesExtracted(),
+                job.progress.totalBytesExpected(),
+                job.progress.archiveBytesFreedOrSkipped(),
+                job.progress.entriesDone(),
+                job.progress.totalEntries(),
+                0,
+                "Cancelled"
+        );
         notifyChanged();
     }
 
