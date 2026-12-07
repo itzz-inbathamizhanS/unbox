@@ -10,6 +10,7 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_JUSTIFY, TA_LEFT
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
@@ -297,9 +298,11 @@ def build_pdf(spe_rows, sim_rows):
     # Wiley SPE style: 12-pt single-column, single-spaced, Times Roman & Courier for code
     s_title = ParagraphStyle("SPETitle", parent=styles["Normal"], fontName="Times-Bold", fontSize=16, leading=20, spaceAfter=8)
     s_meta = ParagraphStyle("SPEMeta", parent=styles["Normal"], fontName="Times-Roman", fontSize=11, leading=14, spaceAfter=4)
+    s_meta_j = ParagraphStyle("SPEMetaJ", parent=s_meta, alignment=TA_JUSTIFY)
     s_h1 = ParagraphStyle("SPEH1", parent=styles["Normal"], fontName="Times-Bold", fontSize=13, leading=16, spaceBefore=12, spaceAfter=6)
     s_h2 = ParagraphStyle("SPEH2", parent=styles["Normal"], fontName="Times-Bold", fontSize=12, leading=15, spaceBefore=8, spaceAfter=4)
-    s_body = ParagraphStyle("SPEBody", parent=styles["Normal"], fontName="Times-Roman", fontSize=12, leading=15, spaceAfter=6)
+    s_body = ParagraphStyle("SPEBody", parent=styles["Normal"], fontName="Times-Roman", fontSize=12, leading=15, spaceAfter=6, alignment=TA_JUSTIFY)
+    s_keywords = ParagraphStyle("SPEKey", parent=s_body, alignment=TA_LEFT)
     s_caption = ParagraphStyle("SPECap", parent=styles["Normal"], fontName="Times-Italic", fontSize=10.5, leading=13, spaceBefore=4, spaceAfter=8)
     s_code = ParagraphStyle("SPECode", parent=styles["Normal"], fontName="Courier", fontSize=9.5, leading=11.5, leftIndent=14, spaceAfter=6)
     s_ref = ParagraphStyle("SPERef", parent=styles["Normal"], fontName="Times-Roman", fontSize=10.0, leading=12.0, leftIndent=18, firstLineIndent=-18, spaceAfter=2.5)
@@ -316,15 +319,15 @@ def build_pdf(spe_rows, sim_rows):
     story.append(Spacer(1, 8))
 
     story.append(Paragraph("Statements and Declarations", s_h2))
-    story.append(Paragraph("<b>Data Availability Statement:</b> The complete Java 21 source code, unit tests, simulation harness, empirical CSV datasets, and figure generation scripts supporting the findings of this study are openly available on GitHub at https://github.com/itzz-inbathamizhanS/unbox (MIT License).", s_meta))
+    story.append(Paragraph("<b>Data Availability Statement:</b> The complete Java 21 source code, unit tests, simulation harness, empirical CSV datasets, and figure generation scripts supporting the findings of this study are openly available on GitHub at https://github.com/itzz-inbathamizhanS/unbox (MIT License).", s_meta_j))
     story.append(Paragraph("<b>Funding Statement:</b> This work received no specific grant from any funding agency in the public, commercial, or not-for-profit sectors.", s_meta))
     story.append(Paragraph("<b>Conflict of Interest Disclosure:</b> The author declares no conflict of interest.", s_meta))
     story.append(Spacer(1, 8))
 
     story.append(Paragraph("Practitioner Points", s_h2))
-    story.append(Paragraph("1. Unbox eliminates the traditional 2x disk-space penalty by streaming remote ZIP, 7z, and compressed TAR archives directly from HTTP Range requests into CRC32-verified files without storing the container.", s_meta))
-    story.append(Paragraph("2. For archives already on disk, Unbox minimizes peak storage using preflight space verification, reverse ZIP tail-truncation, and OS sparse hole-punching (NTFS FSCTL_SET_ZERO_DATA and Linux fallocate).", s_meta))
-    story.append(Paragraph("3. Atomic checkpoints (.unbox-journal) and 16 MB chunk-level staging (.unbox-part) enable crash-safe resumption on unstable connections.", s_meta))
+    story.append(Paragraph("1. Unbox eliminates the traditional 2x disk-space penalty by streaming remote ZIP, 7z, and compressed TAR archives directly from HTTP Range requests into CRC32-verified files without storing the container.", s_meta_j))
+    story.append(Paragraph("2. For archives already on disk, Unbox minimizes peak storage using preflight space verification, reverse ZIP tail-truncation, and OS sparse hole-punching (NTFS FSCTL_SET_ZERO_DATA and Linux fallocate).", s_meta_j))
+    story.append(Paragraph("3. Atomic checkpoints (.unbox-journal) and 16 MB chunk-level staging (.unbox-part) enable crash-safe resumption on unstable connections.", s_meta_j))
     story.append(Spacer(1, 8))
 
     story.append(Paragraph("Abstract", s_h1))
@@ -346,7 +349,7 @@ def build_pdf(spe_rows, sim_rows):
         "208.62 GB remote ZIP archive in approximately 3 seconds while reading only 102.90 KB."
     )
     story.append(Paragraph(abstract_text, s_body))
-    story.append(Paragraph("<b>Keywords:</b> streaming decompression; HTTP range requests; sparse files; in-place extraction; archive formats; storage optimization", s_body))
+    story.append(Paragraph("<b>Keywords:</b> streaming decompression; HTTP range requests; sparse files; in-place extraction; archive formats; storage optimization", s_keywords))
     story.append(PageBreak())
 
     # ---- SECTION 1: INTRODUCTION ----
@@ -694,12 +697,14 @@ def build_pdf(spe_rows, sim_rows):
     for r in refs:
         story.append(Paragraph(r, s_ref))
 
-    story.append(Spacer(1, 10))
-    story.append(Paragraph("Figure Legends", s_h1))
-    story.append(Paragraph("Figure 1. Modular software architecture of Unbox showing compile-time code sharing across standalone CLI and Desktop deliverables.", s_meta))
-    story.append(Paragraph("Figure 2. Observed peak disk footprint across 256 MB comparative benchmarks and 6 real-time environment simulations.", s_meta))
-    story.append(Paragraph("Figure 3. Linear throughput scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-connection throttle.", s_meta))
-    story.append(Paragraph("Figure 4. Unbox standalone applications: (a) Desktop Light Mode, (b) Desktop Dark Mode, (c) Remote Entry Picker, and (d) Standalone CLI.", s_meta))
+    story.append(Spacer(1, 6))
+    story.append(KeepTogether([
+        Paragraph("Figure Legends", s_h1),
+        Paragraph("Figure 1. Modular software architecture of Unbox showing compile-time code sharing across standalone CLI and Desktop deliverables.", s_meta),
+        Paragraph("Figure 2. Observed peak disk footprint across 256 MB comparative benchmarks and 6 real-time environment simulations.", s_meta),
+        Paragraph("Figure 3. Linear throughput scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-connection throttle.", s_meta),
+        Paragraph("Figure 4. Unbox standalone applications: (a) Desktop Light Mode, (b) Desktop Dark Mode, (c) Remote Entry Picker, and (d) Standalone CLI.", s_meta),
+    ]))
 
     doc.build(story)
     print(f"Built PDF: {pdf_path}")
@@ -771,18 +776,20 @@ def _docx_add_table(doc, headers, rows, col_widths, center_cols=None, highlight_
             _docx_style_cell(row.cells[c_idx], val, bold=is_last, align=al, bg_hex=bg, size=8.2, width_in=col_widths[c_idx])
 
 
-def _docx_add_runs(doc, segments, space_after=6, size=12, align=WD_ALIGN_PARAGRAPH.LEFT, keep_with_next=False, left_indent=0.0, first_line_indent=0.0):
+def _docx_add_runs(doc, segments, space_after=6, size=12, align=WD_ALIGN_PARAGRAPH.JUSTIFY, keep_with_next=False, left_indent=0.0, first_line_indent=0.0, bg_hex=None):
     p = doc.add_paragraph()
     p.alignment = align
     pf = p.paragraph_format
     pf.space_before = Pt(0)
     pf.space_after = Pt(space_after)
-    pf.line_spacing = 1.15
+    pf.line_spacing = 1.05
     pf.keep_with_next = keep_with_next
     if left_indent:
         pf.left_indent = Inches(left_indent)
     if first_line_indent:
         pf.first_line_indent = Inches(first_line_indent)
+    if bg_hex:
+        p._p.get_or_add_pPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{bg_hex}"/>'))
     for seg in segments:
         if isinstance(seg, str):
             text, b, it, sup, font_name, sz = seg, False, False, False, "Times New Roman", size
@@ -830,7 +837,7 @@ def _docx_add_figure(doc, tiff_name, caption_text, width_in=6.35):
     p_cap = _docx_add_runs(
         doc,
         [{"t": caption_text.split(".")[0] + ".", "b": True, "i": True}, {"t": caption_text[len(caption_text.split(".")[0]) + 1:], "i": True}],
-        space_after=8, size=10.5
+        space_after=8, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT
     )
     return p_cap
 
@@ -851,17 +858,17 @@ def build_docx(spe_rows, sim_rows):
     normal.font.size = Pt(12)
 
     # ---- TITLE PAGE ----
-    _docx_add_runs(doc, [{"t": "Unbox: A Zero-Overhead Streaming Download Extractor and In-Place Archive Unpacker", "b": True, "sz": 16}], space_after=8, size=16)
-    _docx_add_runs(doc, [{"t": "Short Running Title: ", "b": True}, "Unbox: Zero-Overhead Streaming and In-Place Archive Extraction"], space_after=4, size=11)
-    _docx_add_runs(doc, [{"t": "Author: ", "b": True}, "Inbathamizhan S", {"t": "1", "s": True}, "*"], space_after=4, size=11)
-    _docx_add_runs(doc, [{"t": "Affiliation: ", "b": True}, {"t": "1", "s": True}, "Department of Computer Science and Engineering, Kalasalingam Academy of Research and Education, Virudhunagar, Tamil Nadu, India"], space_after=4, size=11)
-    _docx_add_runs(doc, [{"t": "ORCID: ", "b": True}, "https://orcid.org/0009-0008-3813-4772"], space_after=4, size=11)
-    _docx_add_runs(doc, [{"t": "Corresponding Author: ", "b": True}, "Inbathamizhan S | Email: itzz.inba05@gmail.com | Virudhunagar, Tamil Nadu, India"], space_after=8, size=11)
+    _docx_add_runs(doc, [{"t": "Unbox: A Zero-Overhead Streaming Download Extractor and In-Place Archive Unpacker", "b": True, "sz": 16}], space_after=8, size=16, align=WD_ALIGN_PARAGRAPH.LEFT)
+    _docx_add_runs(doc, [{"t": "Short Running Title: ", "b": True}, "Unbox: Zero-Overhead Streaming and In-Place Archive Extraction"], space_after=4, size=11, align=WD_ALIGN_PARAGRAPH.LEFT)
+    _docx_add_runs(doc, [{"t": "Author: ", "b": True}, "Inbathamizhan S", {"t": "1", "s": True}, "*"], space_after=4, size=11, align=WD_ALIGN_PARAGRAPH.LEFT)
+    _docx_add_runs(doc, [{"t": "Affiliation: ", "b": True}, {"t": "1", "s": True}, "Department of Computer Science and Engineering, Kalasalingam Academy of Research and Education, Virudhunagar, Tamil Nadu, India"], space_after=4, size=11, align=WD_ALIGN_PARAGRAPH.LEFT)
+    _docx_add_runs(doc, [{"t": "ORCID: ", "b": True}, "https://orcid.org/0009-0008-3813-4772"], space_after=4, size=11, align=WD_ALIGN_PARAGRAPH.LEFT)
+    _docx_add_runs(doc, [{"t": "Corresponding Author: ", "b": True}, "Inbathamizhan S | Email: itzz.inba05@gmail.com | Virudhunagar, Tamil Nadu, India"], space_after=8, size=11, align=WD_ALIGN_PARAGRAPH.LEFT)
 
     _docx_add_heading(doc, "Statements and Declarations", level=2)
-    _docx_add_runs(doc, [{"t": "Data Availability Statement: ", "b": True}, "The complete Java 21 source code, unit tests, simulation harness, empirical CSV datasets, and figure generation scripts supporting the findings of this study are openly available on GitHub at https://github.com/itzz-inbathamizhanS/unbox (MIT License)."], space_after=4, size=11)
-    _docx_add_runs(doc, [{"t": "Funding Statement: ", "b": True}, "This work received no specific grant from any funding agency in the public, commercial, or not-for-profit sectors."], space_after=4, size=11)
-    _docx_add_runs(doc, [{"t": "Conflict of Interest Disclosure: ", "b": True}, "The author declares no conflict of interest."], space_after=8, size=11)
+    _docx_add_runs(doc, [{"t": "Data Availability Statement: ", "b": True}, "The complete Java 21 source code, unit tests, simulation harness, empirical CSV datasets, and figure generation scripts supporting the findings of this study are openly available on GitHub at https://github.com/itzz-inbathamizhanS/unbox (MIT License)."], space_after=4, size=11, align=WD_ALIGN_PARAGRAPH.JUSTIFY)
+    _docx_add_runs(doc, [{"t": "Funding Statement: ", "b": True}, "This work received no specific grant from any funding agency in the public, commercial, or not-for-profit sectors."], space_after=4, size=11, align=WD_ALIGN_PARAGRAPH.LEFT)
+    _docx_add_runs(doc, [{"t": "Conflict of Interest Disclosure: ", "b": True}, "The author declares no conflict of interest."], space_after=8, size=11, align=WD_ALIGN_PARAGRAPH.LEFT)
 
     _docx_add_heading(doc, "Practitioner Points", level=2)
     _docx_add_runs(doc, ["1. Unbox eliminates the traditional 2x disk-space penalty by streaming remote ZIP, 7z, and compressed TAR archives directly from HTTP Range requests into CRC32-verified files without storing the container."], space_after=4, size=11)
@@ -886,7 +893,7 @@ def build_docx(spe_rows, sim_rows):
         "in-place extraction, scales linearly from 25.0 Mbps (1 thread) to 200.1 Mbps (8 threads), and indexes a live "
         "208.62 GB remote ZIP archive in approximately 3 seconds while reading only 102.90 KB."
     )], space_after=6, size=12)
-    _docx_add_runs(doc, [{"t": "Keywords: ", "b": True}, "streaming decompression; HTTP range requests; sparse files; in-place extraction; archive formats; storage optimization"], space_after=6, size=12)
+    _docx_add_runs(doc, [{"t": "Keywords: ", "b": True}, "streaming decompression; HTTP range requests; sparse files; in-place extraction; archive formats; storage optimization"], space_after=6, size=12, align=WD_ALIGN_PARAGRAPH.LEFT)
     doc.add_page_break()
 
     # ---- SECTION 1 ----
@@ -901,7 +908,7 @@ def build_docx(spe_rows, sim_rows):
     _docx_add_runs(doc, ["Several open-source utilities leverage RFC 9110 Range requests to inspect or selectively extract remote ZIP files, including unzip-http,", {"t": "3", "s": True}, " python-remotezip,", {"t": "4", "s": True}, " zipwire,", {"t": "5", "s": True}, " and unzip-http-go.", {"t": "6", "s": True}, " Forward-only parsers such as stream-unzip", {"t": "7", "s": True}, " and browser extensions such as DirectExtract or StreamSaver.js paired with zip.js avoid persisting the container during browser downloads. However, these tools are restricted strictly to the ZIP format, lack multi-chunk resumable recovery for multi-gigabyte entries, and provide no mechanism to shrink archives already present on local drives. Virtual filesystem tools such as archivemount", {"t": "8", "s": True}, " expose compressed files as read-only FUSE directories, sacrificing native I/O performance and failing to produce real writable output folders."])
     _docx_add_runs(doc, ["In parallel, Rapidgzip", {"t": "9", "s": True}, " demonstrated multi-core DEFLATE decompression and random seeking via speculative block boundary detection and cache prefetching, highlighting both the throughput gains of prefetch caching and the latency cost of uncached random seeks. For local storage reclamation, Windows NTFS/ReFS", {"t": "10", "s": True}, " and Linux POSIX filesystems expose kernel sparse hole-punching primitives (FSCTL_SET_ZERO_DATA and fallocate with FALLOC_FL_PUNCH_HOLE, respectively), widely studied in compressed database storage engines.", {"t": "11", "s": True}, " HatchZip", {"t": "12", "s": True}, " pioneered combining reverse tail truncation, forward hole punching, and atomic journaling for local archives, but operates exclusively offline. Table 1 summarizes how Unbox bridges these previously disconnected capabilities."])
 
-    _docx_add_runs(doc, [{"t": "Table 1.", "b": True, "i": True}, {"t": " Comparison of Unbox against prior archive extraction and decompression tools.", "i": True}], space_after=4, size=10.5, keep_with_next=True)
+    _docx_add_runs(doc, [{"t": "Table 1.", "b": True, "i": True}, {"t": " Comparison of Unbox against prior archive extraction and decompression tools.", "i": True}], space_after=4, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT, keep_with_next=True)
     _docx_add_table(
         doc,
         ["System / Work", "Remote Stream", "Selective Pick", "Multi-Chunk", "Local Shrink", "Crash Journal", "Supported Formats"],
@@ -944,10 +951,10 @@ def build_docx(spe_rows, sim_rows):
         p_c = _docx_add_runs(
             doc, [{"t": cl, "f": "Courier New", "sz": 9.5}],
             space_after=0 if idx < len(code_lines) - 1 else 4,
-            size=9.5, keep_with_next=True, left_indent=0.25
+            size=9.5, align=WD_ALIGN_PARAGRAPH.LEFT, keep_with_next=True, left_indent=0.25, bg_hex="F8FAFC"
         )
         p_c.paragraph_format.line_spacing = 1.05
-    _docx_add_runs(doc, [{"t": "Listing 1.", "b": True, "i": True}, {"t": " Single-request Local File Header data-offset calculation in ZipHandler (all lines <= 70 ASCII chars).", "i": True}], space_after=8, size=10.5)
+    _docx_add_runs(doc, [{"t": "Listing 1.", "b": True, "i": True}, {"t": " Single-request Local File Header data-offset calculation in ZipHandler (all lines <= 70 ASCII chars).", "i": True}], space_after=8, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT)
 
     _docx_add_heading(doc, "3.2 Local In-Place Shrinking and Crash-Safe Journaling", level=2)
     _docx_add_runs(doc, ["Before altering a local archive, PreflightAnalyzer evaluates usable disk space, estimated uncompressed output, largest single entry, and underlying filesystem sparse capability (FileStore.type() checking NTFS/ReFS on Windows and ext4/xfs/btrfs/f2fs/tmpfs on Linux). Based on container structure, Unbox selects one of three shrink strategies:"])
@@ -963,7 +970,7 @@ def build_docx(spe_rows, sim_rows):
     _docx_add_heading(doc, "4. Results and Empirical Evaluation", level=1)
     _docx_add_runs(doc, ["We evaluated Unbox on Windows 11 (x86_64 NTFS, Oracle JDK 21.0.12.1) across four reproducible test suites: (A) 256 MB comparative workloads comparing Traditional Download+Unzip against Unbox Remote Streaming and Local In-Place Shrinking; (B) multi-connection scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-stream network throttle; (C) six real-time end-to-end simulations including dropout chunk resumption, NTFS cluster accounting via Windows GetCompressedFileSize, and split-volume deletion; and (D) remote directory indexing of an external 208.62 GB archive."])
 
-    _docx_add_runs(doc, [{"t": "Table 2.", "b": True, "i": True}, {"t": " Comparative storage amplification and throughput on 256 MB STORED and DEFLATED archives.", "i": True}], space_after=4, size=10.5, keep_with_next=True)
+    _docx_add_runs(doc, [{"t": "Table 2.", "b": True, "i": True}, {"t": " Comparative storage amplification and throughput on 256 MB STORED and DEFLATED archives.", "i": True}], space_after=4, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT, keep_with_next=True)
     t2_rows = []
     for r in spe_rows:
         if r["experiment"].startswith("256MB"):
@@ -982,7 +989,7 @@ def build_docx(spe_rows, sim_rows):
 
     _docx_add_runs(doc, ["As shown in Table 2 and Figure 2, Traditional Download+Unzip on the 256 MB STORED dataset required 512.00 MB of peak disk capacity (2.00x amplification). Unbox Remote Stream reduced peak disk consumption to 256.00 MB (1.00x, 50.0% reduction), while Local In-Place Reverse Truncation peaked at 287.25 MB (1.12x, freeing space after every 32 MB shard). On the 256 MB compressible JSONL DEFLATED dataset (0.87 MB compressed archive), Unbox streamed and decompressed all 256.00 MB in 613 ms with 1.00x peak disk and only 0.99 MB total HTTP traffic."])
 
-    _docx_add_runs(doc, [{"t": "Table 3.", "b": True, "i": True}, {"t": " Multi-connection HTTP Range scaling (25 Mbps/stream throttle) and six real-time environment simulations.", "i": True}], space_after=4, size=10.5, keep_with_next=True)
+    _docx_add_runs(doc, [{"t": "Table 3.", "b": True, "i": True}, {"t": " Multi-connection HTTP Range scaling (25 Mbps/stream throttle) and six real-time environment simulations.", "i": True}], space_after=4, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT, keep_with_next=True)
     t3_rows = []
     for r in spe_rows:
         if r["experiment"] == "THREAD_SCALING_128MB":
@@ -1037,13 +1044,13 @@ def build_docx(spe_rows, sim_rows):
         "12. Bavadiya Y. HatchZip: Cross-Platform In-Place Archive Extractor. GitHub. https://github.com/xevrion/hatchzip. Accessed December 8, 2026.",
     ]
     for r in refs:
-        _docx_add_runs(doc, [r], space_after=3, size=10.5, left_indent=0.25, first_line_indent=-0.25)
+        _docx_add_runs(doc, [r], space_after=3, size=10.0, align=WD_ALIGN_PARAGRAPH.LEFT, left_indent=0.25, first_line_indent=-0.25)
 
     _docx_add_heading(doc, "Figure Legends", level=1)
-    _docx_add_runs(doc, ["Figure 1. Modular software architecture of Unbox showing compile-time code sharing across standalone CLI and Desktop deliverables."], space_after=4, size=11)
-    _docx_add_runs(doc, ["Figure 2. Observed peak disk footprint across 256 MB comparative benchmarks and 6 real-time environment simulations."], space_after=4, size=11)
-    _docx_add_runs(doc, ["Figure 3. Linear throughput scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-connection throttle."], space_after=4, size=11)
-    _docx_add_runs(doc, ["Figure 4. Unbox standalone applications: (a) Desktop Light Mode, (b) Desktop Dark Mode, (c) Remote Entry Picker, and (d) Standalone CLI."], space_after=4, size=11)
+    _docx_add_runs(doc, ["Figure 1. Modular software architecture of Unbox showing compile-time code sharing across standalone CLI and Desktop deliverables."], space_after=4, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT, keep_with_next=True)
+    _docx_add_runs(doc, ["Figure 2. Observed peak disk footprint across 256 MB comparative benchmarks and 6 real-time environment simulations."], space_after=4, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT, keep_with_next=True)
+    _docx_add_runs(doc, ["Figure 3. Linear throughput scaling across 1, 2, 4, and 8 Virtual Threads under a 25 Mbps per-connection throttle."], space_after=4, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT, keep_with_next=True)
+    _docx_add_runs(doc, ["Figure 4. Unbox standalone applications: (a) Desktop Light Mode, (b) Desktop Dark Mode, (c) Remote Entry Picker, and (d) Standalone CLI."], space_after=4, size=10.5, align=WD_ALIGN_PARAGRAPH.LEFT)
 
     doc.save(str(docx_path))
     print(f"Built DOCX: {docx_path}")
