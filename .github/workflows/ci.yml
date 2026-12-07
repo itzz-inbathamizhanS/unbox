@@ -9,6 +9,7 @@ on:
 jobs:
   build-and-test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ ubuntu-latest, windows-latest ]
     runs-on: ${{ matrix.os }}
@@ -23,17 +24,22 @@ jobs:
           java-version: 21
           cache: maven
 
-      - name: Build & run unit/integration tests
-        run: ./mvnw test package
+      - name: Build & run unit/integration tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          chmod +x mvnw
+          ./mvnw test package
         shell: bash
 
-      - name: Run real-time environment simulation suite
-        run: |
-          ./mvnw -q -pl unbox-core -am test-compile
-          java -cp "unbox-core/target/test-classes:unbox-cli/target/unbox-cli.jar" dev.unbox.core.UnboxSimulationRunner
+      - name: Build & run unit/integration tests (Windows)
+        if: runner.os == 'Windows'
+        run: .\mvnw.cmd test package
+
+      - name: Run real-time environment simulation suite (Linux)
         if: runner.os == 'Linux'
+        run: java -cp "unbox-core/target/test-classes:unbox-cli/target/unbox-cli.jar" dev.unbox.core.UnboxSimulationRunner
         shell: bash
 
       - name: Run real-time environment simulation suite (Windows)
-        run: powershell -ExecutionPolicy Bypass -File scripts\run-simulation.ps1
         if: runner.os == 'Windows'
+        run: powershell -ExecutionPolicy Bypass -File scripts\run-simulation.ps1
