@@ -25,4 +25,10 @@ java -jar unbox-cli\target\unbox-cli.jar --help
 
 # Run Desktop App
 .\mvnw.cmd -pl unbox-desktop -am spring-boot:run
+
+# Build portable standalone Windows .exe apps (no Java required on user PCs)
+powershell -ExecutionPolicy Bypass -File scripts\build-exe.ps1
+# Outputs:
+#   dist\cli\unbox\unbox.exe
+#   dist\desktop\Unbox\Unbox.exe
 ```
