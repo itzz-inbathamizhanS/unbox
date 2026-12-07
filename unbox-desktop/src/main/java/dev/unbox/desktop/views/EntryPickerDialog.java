@@ -115,6 +115,10 @@ public class EntryPickerDialog extends JDialog {
                     picked.add(fileEntries.get(i).name());
                 }
             }
+            if (picked.isEmpty()) {
+                javax.swing.JOptionPane.showMessageDialog(this, "Please select at least 1 file to extract.");
+                return;
+            }
             selectedResult = picked.size() == fileEntries.size() ? null : picked;
             confirmed = true;
             dispose();

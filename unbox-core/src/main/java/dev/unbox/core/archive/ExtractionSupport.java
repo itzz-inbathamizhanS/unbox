@@ -111,6 +111,9 @@ final class ExtractionSupport {
         private volatile long archiveBytesFreedOrSkipped;
         private volatile ProgressSnapshot.Phase phase = ProgressSnapshot.Phase.EXTRACTING;
         private volatile long lastEmitNanos = 0;
+        private volatile long windowStartNanos = System.nanoTime();
+        private volatile long windowStartBytes = 0;
+        private volatile long lastSpeedBps = 0;
 
         ProgressReporter(ProgressSnapshot.Listener listener, long totalBytesExpected, int totalEntries) {
             this.listener = listener == null ? ProgressSnapshot.Listener.noop() : listener;
@@ -158,8 +161,19 @@ final class ExtractionSupport {
         }
 
         private void emit(String currentEntry, long extracted, String message) {
-            double secs = Math.max(0.001, (System.nanoTime() - startNanos) / 1_000_000_000.0);
-            long bps = (long) (extracted / secs);
+            long now = System.nanoTime();
+            long windowElapsedNanos = now - windowStartNanos;
+            if (windowElapsedNanos >= 1_000_000_000L) {
+                long deltaBytes = Math.max(0L, extracted - windowStartBytes);
+                lastSpeedBps = (long) (deltaBytes / (windowElapsedNanos / 1_000_000_000.0));
+                if (windowElapsedNanos >= 3_000_000_000L) {
+                    windowStartNanos = now;
+                    windowStartBytes = extracted;
+                }
+            } else if (lastSpeedBps == 0 && extracted > 0) {
+                double secs = Math.max(0.05, (now - startNanos) / 1_000_000_000.0);
+                lastSpeedBps = (long) (extracted / secs);
+            }
             listener.onProgress(new ProgressSnapshot(
                     phase,
                     currentEntry,
@@ -168,7 +182,7 @@ final class ExtractionSupport {
                     archiveBytesFreedOrSkipped,
                     entriesDone.get(),
                     totalEntries,
-                    bps,
+                    lastSpeedBps,
                     message
             ));
         }

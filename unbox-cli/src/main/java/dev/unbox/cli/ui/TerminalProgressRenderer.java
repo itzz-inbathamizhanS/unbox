@@ -23,11 +23,13 @@ public final class TerminalProgressRenderer implements ProgressSnapshot.Listener
             entry = "..." + entry.substring(entry.length() - 25);
         }
 
+        double mbps = (snap.bytesPerSecond() * 8.0) / 1_000_000.0;
         String line = String.format(
-                "\r[%s] %5.1f%% | %s/s | Extracted: %s | Saved/Freed: %s | %s   ",
+                "\r[%s] %5.1f%% | %s/s (%.1f Mbps) | Extracted: %s | Saved/Freed: %s | %s   ",
                 bar,
                 pct,
                 UnboxUtils.formatBytes(snap.bytesPerSecond()),
+                mbps,
                 UnboxUtils.formatBytes(snap.bytesExtracted()),
                 UnboxUtils.formatBytes(snap.archiveBytesFreedOrSkipped()),
                 entry

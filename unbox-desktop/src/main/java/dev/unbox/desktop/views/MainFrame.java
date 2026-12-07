@@ -67,6 +67,8 @@ public class MainFrame extends JFrame {
     private final Map<String, JobRowView> jobRows = new LinkedHashMap<>();
     private final AtomicBoolean uiRefreshQueued = new AtomicBoolean(false);
     private JLabel emptyQueueLabel;
+    private JButton checkBtn;
+    private JButton previewBtn;
 
     public MainFrame(UnboxJobService jobService) {
         this.jobService = jobService;
@@ -137,6 +139,7 @@ public class MainFrame extends JFrame {
         themeBtn.addActionListener(e -> {
             UnboxTheme.apply(themeBtn.isSelected());
             jobRows.clear();
+            emptyQueueLabel = null;
             SwingUtilities.updateComponentTreeUI(this);
             buildUi();
             refreshDiskSpaceBadge();
@@ -218,10 +221,10 @@ public class MainFrame extends JFrame {
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         actions.setOpaque(false);
 
-        JButton checkBtn = UnboxTheme.secondaryButton("Check Space");
+        checkBtn = UnboxTheme.secondaryButton("Check Space");
         checkBtn.addActionListener(e -> runSpaceCheck());
 
-        JButton previewBtn = UnboxTheme.secondaryButton("Preview & Pick");
+        previewBtn = UnboxTheme.secondaryButton("Preview & Pick");
         previewBtn.addActionListener(e -> runPreviewAndPick());
 
         JButton startBtn = UnboxTheme.primaryButton("Unbox Now");
@@ -239,10 +242,22 @@ public class MainFrame extends JFrame {
         JPanel card = UnboxTheme.cardPanel();
         card.setLayout(new BorderLayout(8, 10));
 
+        JPanel qHead = new JPanel(new BorderLayout());
+        qHead.setOpaque(false);
         JLabel header = new JLabel("Active & Completed Jobs");
         header.setFont(new Font("Segoe UI", Font.BOLD, 15));
         header.setForeground(UnboxTheme.text());
-        card.add(header, BorderLayout.NORTH);
+        JButton clearDoneBtn = UnboxTheme.secondaryButton("Clear Done");
+        clearDoneBtn.addActionListener(e -> {
+            jobService.clearFinished();
+            jobRows.clear();
+            emptyQueueLabel = null;
+            jobsListPanel.removeAll();
+            refreshJobsPanel();
+        });
+        qHead.add(header, BorderLayout.WEST);
+        qHead.add(clearDoneBtn, BorderLayout.EAST);
+        card.add(qHead, BorderLayout.NORTH);
 
         jobsListPanel.setLayout(new BoxLayout(jobsListPanel, BoxLayout.Y_AXIS));
         jobsListPanel.setOpaque(false);
@@ -257,6 +272,7 @@ public class MainFrame extends JFrame {
     private void refreshJobsPanel() {
         List<UnboxJobService.UnboxJob> jobs = jobService.getJobs();
         if (jobs.isEmpty()) {
+            jobRows.clear();
             if (emptyQueueLabel == null) {
                 jobsListPanel.removeAll();
                 emptyQueueLabel = new JLabel("No jobs yet. Paste a link or drop a file above and click 'Unbox Now'.");
@@ -275,19 +291,32 @@ public class MainFrame extends JFrame {
             emptyQueueLabel = null;
         }
 
-        boolean addedNew = false;
+        // Remove cards for any cleared jobs
+        java.util.Set<String> activeIds = new java.util.HashSet<>();
+        for (UnboxJobService.UnboxJob j : jobs) activeIds.add(j.id);
+        var it = jobRows.entrySet().iterator();
+        boolean structureChanged = false;
+        while (it.hasNext()) {
+            var entry = it.next();
+            if (!activeIds.contains(entry.getKey())) {
+                jobsListPanel.remove(entry.getValue().panel);
+                it.remove();
+                structureChanged = true;
+            }
+        }
+
         for (UnboxJobService.UnboxJob job : jobs) {
             JobRowView row = jobRows.get(job.id);
             if (row == null) {
                 row = new JobRowView(job);
                 jobRows.put(job.id, row);
                 jobsListPanel.add(row.panel, 0);
-                addedNew = true;
+                structureChanged = true;
             }
             row.update(job);
         }
 
-        if (addedNew) {
+        if (structureChanged) {
             jobsListPanel.revalidate();
         }
         jobsListPanel.repaint();
@@ -303,6 +332,7 @@ public class MainFrame extends JFrame {
         final JPanel buttonsPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         final JButton pauseBtn = UnboxTheme.secondaryButton("Pause");
         final JButton cancelBtn = UnboxTheme.secondaryButton("Cancel");
+        final JButton openFolderBtn = UnboxTheme.secondaryButton("Open Folder");
 
         JobRowView(UnboxJobService.UnboxJob job) {
             panel.setBackground(UnboxTheme.bg());
@@ -332,8 +362,10 @@ public class MainFrame extends JFrame {
             buttonsPanel.setOpaque(false);
             pauseBtn.addActionListener(e -> jobService.togglePause(job));
             cancelBtn.addActionListener(e -> jobService.cancel(job));
+            openFolderBtn.addActionListener(e -> openDirectory(job.outputDir));
             buttonsPanel.add(pauseBtn);
             buttonsPanel.add(cancelBtn);
+            buttonsPanel.add(openFolderBtn);
             bottom.add(buttonsPanel, BorderLayout.EAST);
 
             panel.add(top, BorderLayout.NORTH);
@@ -350,12 +382,14 @@ public class MainFrame extends JFrame {
                 default -> UnboxTheme.EOSINE_PINK;
             });
 
+            double mbps = (p.bytesPerSecond() * 8.0) / 1_000_000.0;
             bar.setValue((int) Math.round(p.percent() * 10.0));
-            bar.setString(String.format("%.1f%%  (%s / %s)  •  %s/s",
+            bar.setString(String.format("%.1f%%  (%s / %s)  •  %s/s (%.1f Mbps)",
                     p.percent(),
                     UnboxUtils.formatBytes(p.bytesExtracted()),
                     p.totalBytesExpected() > 0 ? UnboxUtils.formatBytes(p.totalBytesExpected()) : "?",
-                    UnboxUtils.formatBytes(p.bytesPerSecond())));
+                    UnboxUtils.formatBytes(p.bytesPerSecond()),
+                    mbps));
 
             String text = job.error != null ? "Error: " + job.error : p.message();
             if (text != null && text.length() > 70) {
@@ -367,15 +401,53 @@ public class MainFrame extends JFrame {
             boolean active = p.phase() != ProgressSnapshot.Phase.COMPLETED
                     && p.phase() != ProgressSnapshot.Phase.FAILED
                     && p.phase() != ProgressSnapshot.Phase.CANCELLED;
-            buttonsPanel.setVisible(active);
+            pauseBtn.setVisible(active);
+            cancelBtn.setVisible(active);
+            openFolderBtn.setVisible(p.phase() == ProgressSnapshot.Phase.COMPLETED);
+            buttonsPanel.setVisible(active || p.phase() == ProgressSnapshot.Phase.COMPLETED);
             pauseBtn.setText(job.control.isPaused() ? "Resume" : "Pause");
         }
     }
 
     private void runSpaceCheck() {
         String src = sourceField.getText().trim();
-        if (src.isEmpty() || isHttp(src)) {
-            preflightLabel.setText("Remote links stream straight to disk (0 bytes archive saved). Click 'Preview & Pick' to check remote file sizes.");
+        if (src.isEmpty()) {
+            preflightLabel.setForeground(UnboxTheme.muted());
+            preflightLabel.setText("Enter a link or choose an archive file first.");
+            return;
+        }
+        if (isHttp(src)) {
+            checkBtn.setEnabled(false);
+            preflightLabel.setForeground(UnboxTheme.muted());
+            preflightLabel.setText("Checking remote archive size vs free disk space...");
+            new Thread(() -> {
+                try {
+                    URI uri = URI.create(src);
+                    RemoteArchivePreview preview = jobService.previewRemote(uri, buildBaseOptions(null, true));
+                    long needed = preview.totalUncompressedBytes() > 0
+                            ? preview.totalUncompressedBytes()
+                            : Math.max(0L, preview.probe().contentLength());
+                    long free = PreflightAnalyzer.getUsableSpace(Path.of(outputField.getText().trim()));
+                    boolean ok = needed <= 0 || free >= needed;
+                    String text = String.format("Remote %s | Archive: %s | Output Needed: %s | Free: %s | %s",
+                            preview.format(),
+                            UnboxUtils.formatBytes(preview.probe().contentLength()),
+                            needed > 0 ? UnboxUtils.formatBytes(needed) : "unknown",
+                            UnboxUtils.formatBytes(free),
+                            ok ? "READY (0 archive saved)" : "LOW DISK SPACE");
+                    SwingUtilities.invokeLater(() -> {
+                        checkBtn.setEnabled(true);
+                        preflightLabel.setForeground(ok ? UnboxTheme.SUCCESS_GREEN : Color.RED);
+                        preflightLabel.setText(text);
+                    });
+                } catch (Exception ex) {
+                    SwingUtilities.invokeLater(() -> {
+                        checkBtn.setEnabled(true);
+                        preflightLabel.setForeground(Color.RED);
+                        preflightLabel.setText("Check failed: " + ex.getMessage());
+                    });
+                }
+            }, "unbox-check").start();
             return;
         }
         try {
@@ -393,6 +465,8 @@ public class MainFrame extends JFrame {
             JOptionPane.showMessageDialog(this, "Enter a link or choose an archive file first.");
             return;
         }
+        previewBtn.setEnabled(false);
+        previewBtn.setText("Inspecting...");
         preflightLabel.setForeground(UnboxTheme.muted());
         preflightLabel.setText("Inspecting archive entries...");
         setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.WAIT_CURSOR));
@@ -410,6 +484,8 @@ public class MainFrame extends JFrame {
                     note = "Local archive preview (" + entries.size() + " entries)";
                 }
                 SwingUtilities.invokeLater(() -> {
+                    previewBtn.setEnabled(true);
+                    previewBtn.setText("Preview & Pick");
                     setCursor(java.awt.Cursor.getDefaultCursor());
                     preflightLabel.setText(note);
                     if (entries.isEmpty()) {
@@ -423,6 +499,8 @@ public class MainFrame extends JFrame {
                 });
             } catch (Exception ex) {
                 SwingUtilities.invokeLater(() -> {
+                    previewBtn.setEnabled(true);
+                    previewBtn.setText("Preview & Pick");
                     setCursor(java.awt.Cursor.getDefaultCursor());
                     String err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
                     preflightLabel.setForeground(Color.RED);
@@ -443,8 +521,13 @@ public class MainFrame extends JFrame {
         boolean keep = keepArchiveCheck.isSelected() || (selectedEntries != null && !selectedEntries.isEmpty());
 
         if (isHttp(src)) {
-            UnboxOptions opts = buildBaseOptions(selectedEntries, true);
-            jobService.submitRemote(URI.create(src), opts);
+            try {
+                URI uri = URI.create(src);
+                UnboxOptions opts = buildBaseOptions(selectedEntries, true);
+                jobService.submitRemote(uri, opts);
+            } catch (IllegalArgumentException ex) {
+                JOptionPane.showMessageDialog(this, "Invalid URL: " + ex.getMessage(), "Unbox", JOptionPane.ERROR_MESSAGE);
+            }
             return;
         }
 
@@ -488,6 +571,9 @@ public class MainFrame extends JFrame {
 
     private void chooseSourceFile() {
         JFileChooser fc = new JFileChooser();
+        fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(
+                "Archives (.zip, .7z, .rar, .tar, .gz, .zst, .xz, .bz2, .001)",
+                "zip", "7z", "rar", "tar", "gz", "tgz", "zst", "xz", "bz2", "001"));
         if (fc.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
             sourceField.setText(fc.getSelectedFile().getAbsolutePath());
             runSpaceCheck();
@@ -495,11 +581,25 @@ public class MainFrame extends JFrame {
     }
 
     private void chooseOutputDir() {
-        JFileChooser fc = new JFileChooser();
+        Path current = Path.of(outputField.getText().trim());
+        while (current != null && !java.nio.file.Files.exists(current)) {
+            current = current.getParent();
+        }
+        JFileChooser fc = current != null ? new JFileChooser(current.toFile()) : new JFileChooser();
         fc.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
         if (fc.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
             outputField.setText(fc.getSelectedFile().getAbsolutePath());
             refreshDiskSpaceBadge();
+        }
+    }
+
+    private void openDirectory(Path dir) {
+        try {
+            if (java.awt.Desktop.isDesktopSupported()) {
+                java.awt.Desktop.getDesktop().open(dir.toFile());
+            }
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "Could not open folder: " + ex.getMessage());
         }
     }
 

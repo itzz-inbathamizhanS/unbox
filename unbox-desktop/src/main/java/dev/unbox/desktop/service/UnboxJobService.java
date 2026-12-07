@@ -148,6 +148,17 @@ public class UnboxJobService {
     public void togglePause(UnboxJob job) {
         if (job.control.isPaused()) {
             job.control.resume();
+            job.progress = new ProgressSnapshot(
+                    ProgressSnapshot.Phase.EXTRACTING,
+                    job.progress.currentEntry(),
+                    job.progress.bytesExtracted(),
+                    job.progress.totalBytesExpected(),
+                    job.progress.archiveBytesFreedOrSkipped(),
+                    job.progress.entriesDone(),
+                    job.progress.totalEntries(),
+                    job.progress.bytesPerSecond(),
+                    "Resuming..."
+            );
         } else {
             job.control.pause();
             job.progress = new ProgressSnapshot(
@@ -162,6 +173,13 @@ public class UnboxJobService {
                     "Paused"
             );
         }
+        notifyChanged();
+    }
+
+    public void clearFinished() {
+        jobs.removeIf(j -> j.progress.phase() == ProgressSnapshot.Phase.COMPLETED
+                || j.progress.phase() == ProgressSnapshot.Phase.FAILED
+                || j.progress.phase() == ProgressSnapshot.Phase.CANCELLED);
         notifyChanged();
     }
 
