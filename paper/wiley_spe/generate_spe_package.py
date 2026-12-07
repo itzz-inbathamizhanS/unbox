@@ -1086,15 +1086,59 @@ GitHub: https://github.com/itzz-inbathamizhanS/unbox
 """
     (SPE_DIR / "Cover_Letter_SPE.txt").write_text(cover_letter, encoding="utf-8")
 
+    # Word (.docx) Cover Letter
+    cl_doc = Document()
+    for sec in cl_doc.sections:
+        sec.page_width = Inches(8.5)
+        sec.page_height = Inches(11.0)
+        sec.top_margin = Inches(1.0)
+        sec.bottom_margin = Inches(1.0)
+        sec.left_margin = Inches(1.0)
+        sec.right_margin = Inches(1.0)
+    cl_paragraphs = [
+        ("Date: 08 December 2026", WD_ALIGN_PARAGRAPH.LEFT, 10),
+        ("Dear Editors-in-Chief and Editorial Board,\nSoftware: Practice and Experience (John Wiley & Sons)", WD_ALIGN_PARAGRAPH.LEFT, 10),
+        ('Please consider our manuscript, "Unbox: A Zero-Overhead Streaming Download Extractor and In-Place Archive Unpacker," for publication as a Research Article in Software: Practice and Experience.', WD_ALIGN_PARAGRAPH.JUSTIFY, 8),
+        ("Alignment with Aims and Scope: This work falls squarely within the journal's focus on detailed systems accounts, practical software tools, and comparative tool evaluations. Specifically, Unbox resolves the 2x disk-space amplification bottleneck encountered when acquiring or unpacking multi-gigabyte software distributions and research datasets. We detail the protocol, filesystem, and concurrency engineering required to combine RFC 9110 HTTP Range streaming with kernel-level NTFS/Linux sparse hole-punching and atomic crash-safe journaling inside independent Java 21 CLI and Desktop applications.", WD_ALIGN_PARAGRAPH.JUSTIFY, 8),
+        ("Declarations:", WD_ALIGN_PARAGRAPH.LEFT, 4),
+        ("- This manuscript is original, has not been published previously, and is not under consideration elsewhere.", WD_ALIGN_PARAGRAPH.LEFT, 3),
+        ("- We select the standard Subscription (Copyright Transfer Agreement) publishing model (no Open Access APC).", WD_ALIGN_PARAGRAPH.LEFT, 3),
+        ("- All source code, benchmark scripts, and evaluation datasets are publicly archived under the MIT License at https://github.com/itzz-inbathamizhanS/unbox.", WD_ALIGN_PARAGRAPH.LEFT, 8),
+        ("Thank you for your time and consideration.", WD_ALIGN_PARAGRAPH.LEFT, 10),
+        ("Sincerely,\nInbathamizhan S\nDepartment of Computer Science and Engineering\nKalasalingam Academy of Research and Education\nVirudhunagar, Tamil Nadu, India\nEmail: itzz.inba05@gmail.com\nORCID: https://orcid.org/0009-0008-3813-4772\nGitHub: https://github.com/itzz-inbathamizhanS/unbox", WD_ALIGN_PARAGRAPH.LEFT, 0),
+    ]
+    for txt, aln, sp in cl_paragraphs:
+        _docx_add_runs(cl_doc, [txt], space_after=sp, size=12, align=aln)
+    cl_doc.save(str(SPE_DIR / "Cover_Letter_SPE.docx"))
+
+    # PDF Cover Letter
+    cl_pdf = SimpleDocTemplate(str(SPE_DIR / "Cover_Letter_SPE.pdf"), pagesize=letter, leftMargin=1.0*inch, rightMargin=1.0*inch, topMargin=1.0*inch, bottomMargin=1.0*inch, title="Cover Letter - Wiley SPE")
+    styles = getSampleStyleSheet()
+    s_cl_l = ParagraphStyle("CLL", parent=styles["Normal"], fontName="Times-Roman", fontSize=12, leading=15, spaceAfter=8, alignment=TA_LEFT)
+    s_cl_j = ParagraphStyle("CLJ", parent=s_cl_l, alignment=TA_JUSTIFY)
+    cl_story = [
+        Paragraph("Date: 08 December 2026", s_cl_l),
+        Paragraph("Dear Editors-in-Chief and Editorial Board,<br/><b>Software: Practice and Experience</b> (John Wiley &amp; Sons)", s_cl_l),
+        Paragraph('Please consider our manuscript, "Unbox: A Zero-Overhead Streaming Download Extractor and In-Place Archive Unpacker," for publication as a Research Article in <i>Software: Practice and Experience</i>.', s_cl_j),
+        Paragraph("<b>Alignment with Aims and Scope:</b> This work falls squarely within the journal's focus on detailed systems accounts, practical software tools, and comparative tool evaluations. Specifically, Unbox resolves the 2x disk-space amplification bottleneck encountered when acquiring or unpacking multi-gigabyte software distributions and research datasets. We detail the protocol, filesystem, and concurrency engineering required to combine RFC 9110 HTTP Range streaming with kernel-level NTFS/Linux sparse hole-punching and atomic crash-safe journaling inside independent Java 21 CLI and Desktop applications.", s_cl_j),
+        Paragraph("<b>Declarations:</b>", s_cl_l),
+        Paragraph("- This manuscript is original, has not been published previously, and is not under consideration elsewhere.", s_cl_l),
+        Paragraph("- We select the standard Subscription (Copyright Transfer Agreement) publishing model (no Open Access APC).", s_cl_l),
+        Paragraph("- All source code, benchmark scripts, and evaluation datasets are publicly archived under the MIT License at https://github.com/itzz-inbathamizhanS/unbox.", s_cl_l),
+        Paragraph("Thank you for your time and consideration.", s_cl_l),
+        Paragraph("Sincerely,<br/><b>Inbathamizhan S</b><br/>Department of Computer Science and Engineering<br/>Kalasalingam Academy of Research and Education<br/>Virudhunagar, Tamil Nadu, India<br/>Email: itzz.inba05@gmail.com | ORCID: https://orcid.org/0009-0008-3813-4772<br/>GitHub: https://github.com/itzz-inbathamizhanS/unbox", s_cl_l),
+    ]
+    cl_pdf.build(cl_story)
+
     checklist = """# Wiley *Software: Practice and Experience* Submission Checklist
 
 Submit at: **https://authors.wiley.com/journal/SPE**
 
 ## 1. Manuscript & Supporting Files Ready Here
 - [x] **Main Manuscript (MS Word `.docx` — embedded tables & figures):** `paper/wiley_spe/Unbox_Wiley_SPE_Manuscript.docx`
-- [x] **Main Manuscript (PDF reference):** `paper/wiley_spe/Unbox_Wiley_SPE_Manuscript.pdf`
+- [x] **Main Manuscript (PDF):** `paper/wiley_spe/Unbox_Wiley_SPE_Manuscript.pdf`
+- [x] **Cover Letter (Word & PDF):** `paper/wiley_spe/Cover_Letter_SPE.docx` and `paper/wiley_spe/Cover_Letter_SPE.pdf`
 - [x] **LaTeX Source (Revision stage):** `paper/wiley_spe/unbox_spe_manuscript.tex`
-- [x] **Cover Letter:** `paper/wiley_spe/Cover_Letter_SPE.txt`
 - [x] **High-DPI Figures (Revision stage):** `paper/wiley_spe/figures/fig1_architecture.tiff` (600 DPI), `fig2_disk_amplification.tiff` (600 DPI), `fig3_thread_scaling.tiff` (600 DPI), `fig4_user_interfaces.tiff` (300 DPI).
 
 ## 2. Quick Steps Before Clicking Submit
