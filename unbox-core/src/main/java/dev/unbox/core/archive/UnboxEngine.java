@@ -72,9 +72,17 @@ public class UnboxEngine {
 
         if (format.isTarFamily()) {
             try (InputStream stream = httpClient.openStream(probe.finalUri(), options.headers(), 0)) {
-                List<ArchiveEntryInfo> partial = TarStreamHandler.listEntries(stream, format, 200);
+                InputStream capped = limitStream(stream, 2L * 1024L * 1024L);
+                List<ArchiveEntryInfo> partial;
+                try {
+                    partial = TarStreamHandler.listEntries(capped, format, 100);
+                } catch (IOException truncated) {
+                    partial = List.of();
+                }
                 return new RemoteArchivePreview(probe, format, partial, false,
-                        "Previewed first " + partial.size() + " entries sequentially (TAR streams live without Range).");
+                        partial.isEmpty()
+                                ? "TAR archives stream sequentially from start — click 'Unbox Now' to extract live without saving."
+                                : "Previewed first " + partial.size() + " entries from initial 2 MB (TAR streams live without Range).");
             }
         }
 
@@ -383,6 +391,29 @@ public class UnboxEngine {
             return allDeleted;
         }
         return Files.deleteIfExists(abs);
+    }
+
+    private static InputStream limitStream(InputStream in, long maxBytes) {
+        return new InputStream() {
+            private long remaining = maxBytes;
+
+            @Override
+            public int read() throws IOException {
+                if (remaining <= 0) return -1;
+                int b = in.read();
+                if (b != -1) remaining--;
+                return b;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (remaining <= 0) return -1;
+                int toRead = (int) Math.min(len, remaining);
+                int n = in.read(b, off, toRead);
+                if (n > 0) remaining -= n;
+                return n;
+            }
+        };
     }
 
     private static UnboxJournal loadOrCreateJournal(Path journalPath, String source, UnboxOptions options, String mode) throws IOException {

@@ -40,7 +40,10 @@ final class ZipHandler {
 
     static List<ArchiveEntryInfo> listSeekable(SeekableByteChannel channel) throws IOException {
         List<ArchiveEntryInfo> entries = new ArrayList<>();
-        try (ZipFile zipFile = ZipFile.builder().setSeekableByteChannel(channel).get()) {
+        try (ZipFile zipFile = ZipFile.builder()
+                .setSeekableByteChannel(channel)
+                .setIgnoreLocalFileHeader(true)
+                .get()) {
             Enumeration<ZipArchiveEntry> en = zipFile.getEntries();
             while (en.hasMoreElements()) {
                 ZipArchiveEntry e = en.nextElement();
@@ -114,8 +117,8 @@ final class ZipHandler {
         int threads = Math.min(options.threads(), Math.max(1, fileTargets.size()));
 
         if (threads <= 1) {
-            try (HttpRangeSeekableChannel dataChannel = new HttpRangeSeekableChannel(client, uri, options.headers(), contentLength);
-                 ZipFile zipFile = ZipFile.builder().setSeekableByteChannel(dataChannel).get()) {
+            try (HttpRangeSeekableChannel dataChannel = new HttpRangeSeekableChannel(client, uri, options.headers(), contentLength, 1024 * 1024, 16);
+                 ZipFile zipFile = ZipFile.builder().setSeekableByteChannel(dataChannel).setIgnoreLocalFileHeader(true).get()) {
                 for (ArchiveEntryInfo info : fileTargets) {
                     extractOneRemoteEntry(zipFile, info, options, reporter, control, journalPath, journal, contentLength);
                 }
@@ -131,8 +134,8 @@ final class ZipHandler {
             for (ArchiveEntryInfo info : fileTargets) {
                 futures.add(pool.submit(() -> {
                     semaphore.acquire();
-                    try (HttpRangeSeekableChannel workerChannel = new HttpRangeSeekableChannel(client, uri, options.headers(), contentLength);
-                         ZipFile zipFile = ZipFile.builder().setSeekableByteChannel(workerChannel).get()) {
+                    try (HttpRangeSeekableChannel workerChannel = new HttpRangeSeekableChannel(client, uri, options.headers(), contentLength, 1024 * 1024, 8);
+                         ZipFile zipFile = ZipFile.builder().setSeekableByteChannel(workerChannel).setIgnoreLocalFileHeader(true).get()) {
                         extractOneRemoteEntry(zipFile, info, options, reporter, control, journalPath, journal, contentLength);
                     } finally {
                         semaphore.release();

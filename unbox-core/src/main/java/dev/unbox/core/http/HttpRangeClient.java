@@ -85,16 +85,36 @@ public class HttpRangeClient {
         }
         long end = start + length - 1;
         HttpRequest.Builder req = HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofSeconds(60))
+                .timeout(Duration.ofSeconds(30))
                 .header("Range", "bytes=" + start + "-" + end)
                 .GET();
         applyHeaders(req, headers);
 
-        HttpResponse<byte[]> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofByteArray());
-        if (resp.statusCode() != 206 && resp.statusCode() != 200) {
-            throw new IOException("HTTP range read failed (" + resp.statusCode() + ") for bytes " + start + "-" + end);
+        HttpResponse<InputStream> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofInputStream());
+        try (InputStream in = resp.body()) {
+            if (resp.statusCode() == 200 && start > 0) {
+                throw new IOException("Server ignored HTTP Range request (returned 200 OK for bytes " + start + "-" + end + ")");
+            }
+            if (resp.statusCode() != 206 && resp.statusCode() != 200) {
+                throw new IOException("HTTP range read failed (" + resp.statusCode() + ") for bytes " + start + "-" + end);
+            }
+            // Strictly cap read to requested length so a 200 OK can never buffer gigabytes into RAM
+            byte[] buf = new byte[length];
+            int offset = 0;
+            while (offset < length) {
+                int n = in.read(buf, offset, length - offset);
+                if (n == -1) {
+                    break;
+                }
+                offset += n;
+            }
+            if (offset == length) {
+                return buf;
+            }
+            byte[] trimmed = new byte[offset];
+            System.arraycopy(buf, 0, trimmed, 0, offset);
+            return trimmed;
         }
-        return resp.body();
     }
 
     public InputStream openStream(URI uri, Map<String, String> headers, long startOffset) throws IOException, InterruptedException {

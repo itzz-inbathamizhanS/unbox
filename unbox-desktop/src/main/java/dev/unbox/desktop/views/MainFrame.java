@@ -333,7 +333,9 @@ public class MainFrame extends JFrame {
             JOptionPane.showMessageDialog(this, "Enter a link or choose an archive file first.");
             return;
         }
+        preflightLabel.setForeground(UnboxTheme.muted());
         preflightLabel.setText("Inspecting archive entries...");
+        setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.WAIT_CURSOR));
         new Thread(() -> {
             try {
                 UnboxOptions opts = buildBaseOptions(null, true);
@@ -348,6 +350,7 @@ public class MainFrame extends JFrame {
                     note = "Local archive preview (" + entries.size() + " entries)";
                 }
                 SwingUtilities.invokeLater(() -> {
+                    setCursor(java.awt.Cursor.getDefaultCursor());
                     preflightLabel.setText(note);
                     if (entries.isEmpty()) {
                         JOptionPane.showMessageDialog(this, note);
@@ -359,9 +362,15 @@ public class MainFrame extends JFrame {
                     }
                 });
             } catch (Exception ex) {
-                SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, "Preview failed: " + ex.getMessage(), "Unbox", JOptionPane.ERROR_MESSAGE));
+                SwingUtilities.invokeLater(() -> {
+                    setCursor(java.awt.Cursor.getDefaultCursor());
+                    String err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+                    preflightLabel.setForeground(Color.RED);
+                    preflightLabel.setText("Preview failed: " + err);
+                    JOptionPane.showMessageDialog(this, "Preview failed: " + err, "Unbox", JOptionPane.ERROR_MESSAGE);
+                });
             }
-        }).start();
+        }, "unbox-preview").start();
     }
 
     private void startJob(Set<String> selectedEntries) {

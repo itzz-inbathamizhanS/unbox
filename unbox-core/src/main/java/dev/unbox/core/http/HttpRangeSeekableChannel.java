@@ -15,8 +15,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * Lets ZIP and 7z readers index and unpack remote archives directly in memory with zero disk archive.
  */
 public class HttpRangeSeekableChannel implements SeekableByteChannel {
-    private static final int DEFAULT_BLOCK_SIZE = 2 * 1024 * 1024; // 2 MB per cached block
-    private static final int DEFAULT_MAX_BLOCKS = 16;              // 32 MB max RAM cache
+    private static final int DEFAULT_BLOCK_SIZE = 256 * 1024; // 256 KB per cached block (fast indexing)
+    private static final int DEFAULT_MAX_BLOCKS = 64;         // 16 MB max RAM cache
 
     private final HttpRangeClient client;
     private final URI uri;
