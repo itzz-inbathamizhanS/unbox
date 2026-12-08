@@ -444,11 +444,13 @@ public class MainFrame extends JFrame {
                     UnboxUtils.formatBytes(p.bytesPerSecond()),
                     mbps));
 
-            String text = job.error != null ? "Error: " + job.error : p.message();
-            if (text != null && text.length() > 70) {
-                text = text.substring(0, 67) + "...";
+            String fullText = job.error != null ? "Error: " + job.error : p.message();
+            String displayText = fullText;
+            if (displayText != null && displayText.length() > 110) {
+                displayText = displayText.substring(0, 107) + "...";
             }
-            msgLabel.setText(text == null ? "" : text);
+            msgLabel.setToolTipText(fullText);
+            msgLabel.setText(displayText == null ? "" : displayText);
             msgLabel.setForeground(job.error != null ? Color.RED : UnboxTheme.muted());
 
             boolean active = p.phase() != ProgressSnapshot.Phase.COMPLETED
@@ -482,12 +484,20 @@ public class MainFrame extends JFrame {
                             : Math.max(0L, preview.probe().contentLength());
                     long free = PreflightAnalyzer.getUsableSpace(Path.of(outputField.getText().trim()));
                     boolean ok = needed <= 0 || free >= needed;
-                    String text = String.format("Remote %s | Archive: %s | Output Needed: %s | Free: %s | %s",
+                    boolean hasEncrypted = preview.entries().stream().anyMatch(ArchiveEntryInfo::encrypted);
+                    String encNote = "";
+                    if (hasEncrypted) {
+                        encNote = new String(passwordField.getPassword()).isEmpty()
+                                ? " | Encrypted (enter Password)"
+                                : " | Encrypted (password set)";
+                    }
+                    String text = String.format("Remote %s | Archive: %s | Output Needed: %s | Free: %s | %s%s",
                             preview.format(),
                             UnboxUtils.formatBytes(preview.probe().contentLength()),
                             needed > 0 ? UnboxUtils.formatBytes(needed) : "unknown",
                             UnboxUtils.formatBytes(free),
-                            ok ? "READY (0 archive saved)" : "LOW DISK SPACE");
+                            ok ? "READY (0 archive saved)" : "LOW DISK SPACE",
+                            encNote);
                     SwingUtilities.invokeLater(() -> {
                         checkBtn.setEnabled(true);
                         preflightLabel.setForeground(ok ? UnboxTheme.SUCCESS_GREEN : Color.RED);
@@ -547,7 +557,25 @@ public class MainFrame extends JFrame {
                     }
                     EntryPickerDialog dialog = new EntryPickerDialog(this, "Preview & Pick Files", entries, note);
                     if (dialog.showDialog()) {
-                        startJob(dialog.getSelectedResult());
+                        Set<String> picked = dialog.getSelectedResult();
+                        boolean needsPassword = entries.stream()
+                                .filter(e -> !e.directory() && e.encrypted())
+                                .anyMatch(e -> picked == null || picked.isEmpty() || picked.contains(e.name()));
+                        if (needsPassword && passwordField.getPassword().length == 0) {
+                            JPasswordField promptPw = new JPasswordField(20);
+                            int pwAns = JOptionPane.showConfirmDialog(
+                                    this,
+                                    promptPw,
+                                    "Archive Password Required",
+                                    JOptionPane.OK_CANCEL_OPTION,
+                                    JOptionPane.QUESTION_MESSAGE
+                            );
+                            if (pwAns != JOptionPane.OK_OPTION || promptPw.getPassword().length == 0) {
+                                return;
+                            }
+                            passwordField.setText(new String(promptPw.getPassword()));
+                        }
+                        startJob(picked);
                     }
                 });
             } catch (Exception ex) {

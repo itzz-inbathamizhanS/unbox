@@ -173,7 +173,7 @@ final class ZipHandler {
                 if (control != null && control.isCancelled()) {
                     throw new CancellationException("Job cancelled by user");
                 }
-                if (plan.method() == ZipEntry.STORED && plan.compressedSize() >= multiChunkThreshold) {
+                if (!plan.encrypted() && plan.method() == ZipEntry.STORED && plan.compressedSize() >= multiChunkThreshold) {
                     // Stream large STORED files using resumable 16 MB Range chunks directly into .unbox-part FileChannel
                     try {
                         streamLargeStoredEntryParallel(client, uri, plan, threads, options, reporter, control, journalPath, journal, contentLength);
@@ -255,15 +255,15 @@ final class ZipHandler {
             long archiveSize
     ) throws IOException, InterruptedException {
         if (control != null) control.checkpoint();
-        if (plan.encrypted()) {
-            throw new IOException("Encrypted remote ZIP entry '" + plan.name() + "' requires local extraction with password.");
-        }
         Path target = UnboxUtils.safeResolve(options.outputDir(), plan.name());
+        if (plan.encrypted()) {
+            streamEncryptedRemoteEntry(client, uri, plan, options, reporter, control, journalPath, journal, archiveSize, target);
+            return;
+        }
         if (plan.compressedSize() == 0) {
             if (target.getParent() != null) Files.createDirectories(target.getParent());
             Files.write(target, new byte[0]);
-            ExtractionSupport.recordEntryDone(journalPath, journal, plan.name(), archiveSize);
-            reporter.incrementEntriesDone(plan.name(), "Streamed " + plan.name());
+            recordRemoteEntryCompleted(archiveSize, plan.name(), reporter, journalPath, journal);
             return;
         }
 
@@ -294,12 +294,67 @@ final class ZipHandler {
             }
         }
 
-        reporter.setArchiveBytesFreedOrSkipped(archiveSize);
+        recordRemoteEntryCompleted(archiveSize, plan.name(), reporter, journalPath, journal);
+    }
+
+    private static void streamEncryptedRemoteEntry(
+            HttpRangeClient client,
+            URI uri,
+            RemoteZipEntryPlan plan,
+            UnboxOptions options,
+            ExtractionSupport.ProgressReporter reporter,
+            JobControl control,
+            Path journalPath,
+            UnboxJournal journal,
+            long archiveSize,
+            Path target
+    ) throws IOException, InterruptedException {
+        String password = options.password();
+        if (password == null || password.isEmpty()) {
+            throw new IOException("Password required for encrypted entry '" + plan.name() + "' — enter Password and retry.");
+        }
+        long dataOffset = resolveRemoteDataOffset(client, uri, options.headers(), plan.localHeaderOffset());
+        long headerBytes = dataOffset - plan.localHeaderOffset();
+        // Extra 64 B covers trailing AES HMAC tag (10 B) and optional Data Descriptor (16-24 B)
+        long rawNeeded = headerBytes + Math.max(0L, plan.compressedSize()) + 64L;
+        long span = archiveSize > plan.localHeaderOffset()
+                ? Math.min(archiveSize - plan.localHeaderOffset(), rawNeeded)
+                : rawNeeded;
+
+        FileHeader fh = new FileHeader();
+        fh.setFileName(plan.name());
+        fh.setCrc(plan.crc32());
+        fh.setCompressedSize(plan.compressedSize());
+        fh.setUncompressedSize(plan.uncompressedSize());
+        fh.setDirectory(false);
+
+        reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
+        try (InputStream raw = client.openStreamRange(uri, options.headers(), plan.localHeaderOffset(), span);
+             Closeable reg = control != null ? control.registerStream(raw) : () -> {};
+             net.lingala.zip4j.io.inputstream.ZipInputStream zin = new net.lingala.zip4j.io.inputstream.ZipInputStream(
+                     new BufferedInputStream(raw, 256 * 1024), password.toCharArray())) {
+            net.lingala.zip4j.model.LocalFileHeader lfh = zin.getNextEntry(fh, false);
+            if (lfh == null) {
+                throw new IOException("Failed to read encrypted ZIP header for '" + plan.name() + "'");
+            }
+            ExtractionSupport.copyStream(zin, target, control, null, reporter, plan.name());
+        }
+        recordRemoteEntryCompleted(archiveSize, plan.name(), reporter, journalPath, journal);
+    }
+
+    private static void recordRemoteEntryCompleted(
+            long savedBytes,
+            String entryName,
+            ExtractionSupport.ProgressReporter reporter,
+            Path journalPath,
+            UnboxJournal journal
+    ) throws IOException {
+        reporter.setArchiveBytesFreedOrSkipped(savedBytes);
         if (journal != null) {
             journal.bytesExtracted = reporter.getBytesExtracted();
         }
-        ExtractionSupport.recordEntryDone(journalPath, journal, plan.name(), archiveSize);
-        reporter.incrementEntriesDone(plan.name(), "Streamed " + plan.name());
+        ExtractionSupport.recordEntryDone(journalPath, journal, entryName, savedBytes);
+        reporter.incrementEntriesDone(entryName, "Streamed " + entryName);
     }
 
     private static void streamLargeStoredEntryParallel(
@@ -437,6 +492,11 @@ final class ZipHandler {
             Path journalPath,
             UnboxJournal journal
     ) throws IOException {
+        String password = options.password();
+        if (password != null && !password.isEmpty()) {
+            extractRemoteSequentialEncrypted(rawStream, archiveSize, password, options, reporter, control, journalPath, journal);
+            return;
+        }
         try (ZipArchiveInputStream zin = new ZipArchiveInputStream(rawStream)) {
             ZipArchiveEntry entry;
             while ((entry = zin.getNextEntry()) != null) {
@@ -450,6 +510,9 @@ final class ZipHandler {
                 if (journal != null && journal.completedEntries.contains(name)) {
                     continue;
                 }
+                if (!entry.isDirectory() && entry.getGeneralPurposeBit().usesEncryption()) {
+                    throw new IOException("Password required for encrypted entry '" + name + "' — enter Password and retry.");
+                }
                 Path target = UnboxUtils.safeResolve(options.outputDir(), name);
                 if (entry.isDirectory()) {
                     Files.createDirectories(target);
@@ -458,12 +521,44 @@ final class ZipHandler {
                     ExtractionSupport.copyStreamVerified(zin, target, entry.getCrc(), control, null, reporter, name);
                 }
                 long saved = archiveSize > 0 ? archiveSize : reporter.getBytesExtracted();
-                reporter.setArchiveBytesFreedOrSkipped(saved);
-                if (journal != null) {
-                    journal.bytesExtracted = reporter.getBytesExtracted();
+                recordRemoteEntryCompleted(saved, name, reporter, journalPath, journal);
+            }
+        }
+    }
+
+    private static void extractRemoteSequentialEncrypted(
+            InputStream rawStream,
+            long archiveSize,
+            String password,
+            UnboxOptions options,
+            ExtractionSupport.ProgressReporter reporter,
+            JobControl control,
+            Path journalPath,
+            UnboxJournal journal
+    ) throws IOException {
+        try (net.lingala.zip4j.io.inputstream.ZipInputStream zin = new net.lingala.zip4j.io.inputstream.ZipInputStream(
+                new BufferedInputStream(rawStream, 256 * 1024), password.toCharArray())) {
+            net.lingala.zip4j.model.LocalFileHeader lfh;
+            while ((lfh = zin.getNextEntry()) != null) {
+                if (control != null) {
+                    control.checkpoint();
                 }
-                ExtractionSupport.recordEntryDone(journalPath, journal, name, saved);
-                reporter.incrementEntriesDone(name, "Streamed " + name);
+                String name = lfh.getFileName();
+                if (!ExtractionSupport.isSelected(name, options.selectedEntries())) {
+                    continue;
+                }
+                if (journal != null && journal.completedEntries.contains(name)) {
+                    continue;
+                }
+                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
+                if (lfh.isDirectory()) {
+                    Files.createDirectories(target);
+                } else {
+                    reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
+                    ExtractionSupport.copyStream(zin, target, control, null, reporter, name);
+                }
+                long saved = archiveSize > 0 ? archiveSize : reporter.getBytesExtracted();
+                recordRemoteEntryCompleted(saved, name, reporter, journalPath, journal);
             }
         }
     }

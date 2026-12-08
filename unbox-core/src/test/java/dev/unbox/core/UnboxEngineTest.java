@@ -11,6 +11,10 @@ import dev.unbox.core.model.RemoteArchivePreview;
 import dev.unbox.core.model.UnboxOptions;
 import dev.unbox.core.model.UnboxResult;
 import dev.unbox.core.util.UnboxUtils;
+import net.lingala.zip4j.model.ZipParameters;
+import net.lingala.zip4j.model.enums.AesKeyStrength;
+import net.lingala.zip4j.model.enums.CompressionMethod;
+import net.lingala.zip4j.model.enums.EncryptionMethod;
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
@@ -291,6 +295,101 @@ class UnboxEngineTest {
         } finally {
             bigServer.stop(0);
         }
+    }
+
+    @Test
+    void streamsEncryptedRemoteZipForBothAesAndZipCrypto() throws Exception {
+        String secretText = "Top secret README instructions for early_xmas!".repeat(40);
+        byte[] binaryPayload = "EncryptedBinaryBlock_0123456789ABCDEF".repeat(1200).getBytes(StandardCharsets.UTF_8);
+        String password = "s3cr3t-password!";
+
+        byte[] aesZip = buildEncryptedZip(EncryptionMethod.AES, CompressionMethod.DEFLATE, password, secretText, binaryPayload);
+        byte[] zipCryptoZip = buildEncryptedZip(EncryptionMethod.ZIP_STANDARD, CompressionMethod.STORE, password, secretText, binaryPayload);
+
+        // 1. Range server with AES-256 DEFLATED
+        HttpServer aesServer = startRangeServer("/aes.zip", aesZip, true);
+        try {
+            URI uri = URI.create("http://127.0.0.1:" + aesServer.getAddress().getPort() + "/aes.zip");
+            UnboxEngine engine = new UnboxEngine();
+
+            // Missing password must fail clearly without requiring local download
+            IOException missingEx = assertThrows(IOException.class, () ->
+                    engine.extractRemote(uri, UnboxOptions.builder(tempDir.resolve("aes-nopw")).build(),
+                            ProgressSnapshot.Listener.noop(), new JobControl()));
+            assertTrue(missingEx.getMessage().contains("Password required"));
+
+            // Wrong password must fail and clean up temporary staging files
+            Path wrongOut = tempDir.resolve("aes-wrong");
+            assertThrows(IOException.class, () ->
+                    engine.extractRemote(uri, UnboxOptions.builder(wrongOut).password("wrong").build(),
+                            ProgressSnapshot.Listener.noop(), new JobControl()));
+            assertFalse(Files.exists(wrongOut.resolve("README.txt")));
+            assertFalse(Files.exists(wrongOut.resolve("README.txt.unbox-part")));
+
+            // Right password streams and decrypts directly with 0 archive stored
+            Path okOut = tempDir.resolve("aes-ok");
+            UnboxResult res = engine.extractRemote(uri,
+                    UnboxOptions.builder(okOut).password(password).threads(2).build(),
+                    ProgressSnapshot.Listener.noop(), new JobControl());
+            assertTrue(res.success());
+            assertEquals(secretText, Files.readString(okOut.resolve("README.txt")));
+            assertArrayEquals(binaryPayload, Files.readAllBytes(okOut.resolve("payload/secret.bin")));
+            assertFalse(Files.exists(okOut.resolve("aes.zip")));
+        } finally {
+            aesServer.stop(0);
+        }
+
+        // 2. Range server with ZipCrypto STORED + sequential non-Range fallback
+        HttpServer cryptoRangeServer = startRangeServer("/crypto.zip", zipCryptoZip, true);
+        HttpServer cryptoSeqServer = startRangeServer("/crypto-seq.zip", zipCryptoZip, false);
+        try {
+            URI rangeUri = URI.create("http://127.0.0.1:" + cryptoRangeServer.getAddress().getPort() + "/crypto.zip");
+            Path cryptoOut = tempDir.resolve("crypto-ok");
+            UnboxResult resRange = new UnboxEngine().extractRemote(rangeUri,
+                    UnboxOptions.builder(cryptoOut).password(password).build(),
+                    ProgressSnapshot.Listener.noop(), new JobControl());
+            assertTrue(resRange.success());
+            assertEquals(secretText, Files.readString(cryptoOut.resolve("README.txt")));
+            assertArrayEquals(binaryPayload, Files.readAllBytes(cryptoOut.resolve("payload/secret.bin")));
+
+            URI seqUri = URI.create("http://127.0.0.1:" + cryptoSeqServer.getAddress().getPort() + "/crypto-seq.zip");
+            Path seqOut = tempDir.resolve("crypto-seq-ok");
+            UnboxResult resSeq = new UnboxEngine().extractRemote(seqUri,
+                    UnboxOptions.builder(seqOut).password(password).build(),
+                    ProgressSnapshot.Listener.noop(), new JobControl());
+            assertTrue(resSeq.success());
+            assertEquals(secretText, Files.readString(seqOut.resolve("README.txt")));
+        } finally {
+            cryptoRangeServer.stop(0);
+            cryptoSeqServer.stop(0);
+        }
+    }
+
+    private byte[] buildEncryptedZip(
+            EncryptionMethod encMethod,
+            CompressionMethod compMethod,
+            String password,
+            String readmeText,
+            byte[] secretBytes
+    ) throws IOException {
+        Path zipPath = Files.createTempFile(tempDir, "enc-", ".zip");
+        Files.deleteIfExists(zipPath);
+        try (net.lingala.zip4j.ZipFile zf = new net.lingala.zip4j.ZipFile(zipPath.toFile(), password.toCharArray())) {
+            ZipParameters p1 = new ZipParameters();
+            p1.setEncryptFiles(true);
+            p1.setEncryptionMethod(encMethod);
+            if (encMethod == EncryptionMethod.AES) {
+                p1.setAesKeyStrength(AesKeyStrength.KEY_STRENGTH_256);
+            }
+            p1.setCompressionMethod(compMethod);
+            p1.setFileNameInZip("README.txt");
+            zf.addStream(new java.io.ByteArrayInputStream(readmeText.getBytes(StandardCharsets.UTF_8)), p1);
+
+            ZipParameters p2 = new ZipParameters(p1);
+            p2.setFileNameInZip("payload/secret.bin");
+            zf.addStream(new java.io.ByteArrayInputStream(secretBytes), p2);
+        }
+        return Files.readAllBytes(zipPath);
     }
 
     private static byte[] buildSampleZip(String name1, String body1, String name2, String body2) throws IOException {

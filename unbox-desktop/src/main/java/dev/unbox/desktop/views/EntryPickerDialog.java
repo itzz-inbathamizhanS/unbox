@@ -190,7 +190,7 @@ public class EntryPickerDialog extends JDialog {
             ArchiveEntryInfo info = rows.get(row);
             return switch (col) {
                 case 0 -> checked[row];
-                case 1 -> info.name();
+                case 1 -> info.encrypted() ? info.name() + "  [Encrypted]" : info.name();
                 case 2 -> UnboxUtils.formatBytes(info.safeUncompressedSize());
                 default -> "";
             };
