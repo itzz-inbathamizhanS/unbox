@@ -687,6 +687,10 @@ final class ZipHandler {
                     .sum();
             reporter.setTotals(totalExpected, headers.size());
 
+            // Entries are processed tail-to-front, so once one is verified the file can be cut off at its header.
+            boolean shrink = !options.keepArchive() && options.selectedEntries() == null;
+            long freed = 0L;
+
             for (FileHeader fh : headers) {
                 if (control != null) {
                     control.checkpoint();
@@ -702,11 +706,30 @@ final class ZipHandler {
                 if (fh.isDirectory()) {
                     Files.createDirectories(target);
                 } else {
+                    // ZipCrypto and unencrypted entries carry a CRC32 in the central directory. WinZip-AES entries do
+                    // not (AE-2), but zip4j authenticates them with the HMAC and throws on mismatch.
+                    boolean crcApplies = !fh.isEncrypted()
+                            || fh.getEncryptionMethod() == net.lingala.zip4j.model.enums.EncryptionMethod.ZIP_STANDARD;
                     try (InputStream in = z4j.getInputStream(fh)) {
-                        ExtractionSupport.copyStream(in, target, control, null, reporter, name);
+                        ExtractionSupport.copyStreamVerified(in, target, crcApplies ? fh.getCrc() : -1L,
+                                control, null, reporter, name);
                     }
                 }
-                ExtractionSupport.recordEntryDone(journalPath, journal, name, 0L);
+                if (shrink && fh.getOffsetLocalHeader() >= 0) {
+                    reporter.setPhase(ProgressSnapshot.Phase.SHRINKING);
+                    try (FileChannel cut = FileChannel.open(zipPath, StandardOpenOption.WRITE)) {
+                        long before = cut.size();
+                        if (fh.getOffsetLocalHeader() < before) {
+                            cut.truncate(fh.getOffsetLocalHeader());
+                            freed += before - fh.getOffsetLocalHeader();
+                        }
+                    }
+                    if (journal != null) {
+                        journal.tailTruncatedTo = fh.getOffsetLocalHeader();
+                    }
+                    reporter.setArchiveBytesFreedOrSkipped(freed);
+                }
+                ExtractionSupport.recordEntryDone(journalPath, journal, name, freed);
                 reporter.incrementEntriesDone(name, "Extracted " + name);
             }
         }

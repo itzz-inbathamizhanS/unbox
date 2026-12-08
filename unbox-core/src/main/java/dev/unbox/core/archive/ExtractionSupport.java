@@ -6,12 +6,14 @@ import dev.unbox.core.model.JobControl;
 import dev.unbox.core.model.ProgressSnapshot;
 import dev.unbox.core.model.UnboxOptions;
 
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -91,8 +93,11 @@ final class ExtractionSupport {
         long entryBytes = 0;
         CRC32 crc = expectedCrc32 >= 0 ? new CRC32() : null;
         boolean completed = false;
+        // When the source archive is being shrunk, the extracted bytes must be on stable storage before any of the
+        // source is truncated/punched, otherwise a power loss can destroy both copies.
+        boolean durable = reporter != null && reporter.isDurableOutputs();
         try {
-            try (OutputStream out = Files.newOutputStream(part)) {
+            try (FileOutputStream out = new FileOutputStream(part.toFile())) {
                 int n;
                 while ((n = in.read(buffer)) != -1) {
                     if (control != null) {
@@ -111,6 +116,9 @@ final class ExtractionSupport {
                     }
                 }
                 out.flush();
+                if (durable) {
+                    out.getFD().sync();
+                }
             }
             if (crc != null && (crc.getValue() & 0xFFFFFFFFL) != (expectedCrc32 & 0xFFFFFFFFL)) {
                 throw new IOException(String.format(
@@ -119,6 +127,9 @@ final class ExtractionSupport {
             }
             Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
             completed = true;
+            if (durable) {
+                syncDirectoryQuietly(target.getParent());
+            }
             return entryBytes;
         } finally {
             if (!completed) {
@@ -127,6 +138,18 @@ final class ExtractionSupport {
                 } catch (IOException ignored) {
                 }
             }
+        }
+    }
+
+    /** Best-effort directory fsync so the rename above survives a crash (not possible on every OS; failures are ignored). */
+    static void syncDirectoryQuietly(Path dir) {
+        if (dir == null) {
+            return;
+        }
+        try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
+            ch.force(true);
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // e.g. Windows refuses to open a directory as a channel
         }
     }
 
@@ -168,11 +191,21 @@ final class ExtractionSupport {
         private volatile long windowStartNanos = System.nanoTime();
         private volatile long windowStartBytes = 0;
         private volatile long lastSpeedBps = 0;
+        private volatile boolean durableOutputs;
 
         ProgressReporter(ProgressSnapshot.Listener listener, long totalBytesExpected, int totalEntries) {
             this.listener = listener == null ? ProgressSnapshot.Listener.noop() : listener;
             this.totalBytesExpected = totalBytesExpected;
             this.totalEntries = totalEntries;
+        }
+
+        /** When true, every extracted file is fsynced before it is promoted (used while shrinking the source archive). */
+        void setDurableOutputs(boolean durable) {
+            this.durableOutputs = durable;
+        }
+
+        boolean isDurableOutputs() {
+            return durableOutputs;
         }
 
         void setPhase(ProgressSnapshot.Phase phase) {

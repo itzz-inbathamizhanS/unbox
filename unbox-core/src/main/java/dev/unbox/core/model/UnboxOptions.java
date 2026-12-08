@@ -21,6 +21,13 @@ public record UnboxOptions(
 ) {
     public static final long DEFAULT_HOLE_PUNCH_BYTES = 64L * 1024L * 1024L;
 
+    /** Copy of these options with a different header set (e.g. the redirect-safe headers chosen by the probe). */
+    public UnboxOptions withHeaders(Map<String, String> newHeaders) {
+        return new UnboxOptions(outputDir, password, selectedEntries, threads,
+                newHeaders == null ? Collections.emptyMap() : Map.copyOf(newHeaders),
+                confirmShrinkInPlace, keepArchive, holePunchChunkBytes, resume);
+    }
+
     public static Builder builder(Path outputDir) {
         return new Builder(outputDir);
     }

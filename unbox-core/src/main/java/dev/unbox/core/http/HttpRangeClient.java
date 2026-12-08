@@ -8,6 +8,8 @@ import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Matcher;
@@ -20,42 +22,114 @@ public class HttpRangeClient {
     private static final Pattern CONTENT_RANGE_TOTAL = Pattern.compile("bytes\\s+\\d+-\\d+/(\\d+|\\*)");
     private static final Pattern DISPOSITION_FILENAME = Pattern.compile("filename\\*?=(?:UTF-8''|\"?)([^\";]+)\"?", Pattern.CASE_INSENSITIVE);
 
+    /** Header names (case-insensitive substrings) that must never be sent to a different origin after a redirect. */
+    private static final String[] SENSITIVE_HEADER_MARKERS = {"authorization", "cookie", "token", "secret", "api-key", "apikey", "x-api", "session", "credential"};
+    private static final long DEFAULT_STALL_TIMEOUT_MILLIS =
+            Long.getLong("unbox.http.stallTimeoutSeconds", 60L) * 1000L;
+
+    private volatile long stallTimeoutMillis = DEFAULT_STALL_TIMEOUT_MILLIS;
+
     private final HttpClient httpClient;
+    /**
+     * Client with redirect-following disabled, used only for the probe so that credentials can be dropped
+     * hop by hop. Null when the caller supplied its own HttpClient (its redirect policy is then respected).
+     */
+    private final HttpClient probeClient;
 
     public HttpRangeClient() {
         this.httpClient = HttpClient.newBuilder()
                 .followRedirects(HttpClient.Redirect.NORMAL)
                 .connectTimeout(Duration.ofSeconds(20))
                 .build();
+        this.probeClient = HttpClient.newBuilder()
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .connectTimeout(Duration.ofSeconds(20))
+                .build();
     }
 
     public HttpRangeClient(HttpClient httpClient) {
         this.httpClient = httpClient;
+        this.probeClient = null;
+    }
+
+    /** Maximum time a read on an open response body may block without receiving any data. Default 60 s. */
+    public HttpRangeClient stallTimeout(Duration timeout) {
+        this.stallTimeoutMillis = Math.max(1L, timeout.toMillis());
+        return this;
+    }
+
+    private record Exchange<T>(HttpResponse<T> response, URI uri, Map<String, String> headers) {
+    }
+
+    /**
+     * Sends one probe request, following redirects manually (when possible) and dropping sensitive headers
+     * as soon as a hop leaves the original origin. The JDK client already drops Authorization and Cookie on
+     * such hops but forwards custom headers such as X-Api-Key, which this closes.
+     */
+    private <T> Exchange<T> exchange(String method, URI start, Map<String, String> headers, String range,
+                                     HttpResponse.BodyHandler<T> handler) throws IOException, InterruptedException {
+        Map<String, String> current = headers == null ? Map.of() : headers;
+        URI uri = start;
+        for (int hop = 0; hop < 10; hop++) {
+            HttpRequest.Builder rb = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(20));
+            if ("HEAD".equals(method)) {
+                rb.method("HEAD", HttpRequest.BodyPublishers.noBody());
+            } else {
+                rb.GET();
+            }
+            if (range != null) {
+                rb.header("Range", range);
+            }
+            applyHeaders(rb, current);
+
+            if (probeClient == null) {
+                HttpResponse<T> resp = httpClient.send(rb.build(), handler);
+                return new Exchange<>(resp, resp.uri(), headersForFinalUri(start, resp.uri(), headers, null));
+            }
+
+            HttpResponse<T> resp = probeClient.send(rb.build(), handler);
+            int code = resp.statusCode();
+            Optional<String> location = resp.headers().firstValue("Location");
+            if (code >= 300 && code < 400 && code != 304 && location.isPresent()) {
+                if (resp.body() instanceof InputStream body) {
+                    try {
+                        body.close();
+                    } catch (IOException ignored) {
+                        // redirect body is irrelevant
+                    }
+                }
+                URI next = uri.resolve(location.get());
+                if (!sameOrigin(uri, next)) {
+                    current = headersForFinalUri(uri, next, current, null);
+                }
+                uri = next;
+                continue;
+            }
+            return new Exchange<>(resp, uri, current);
+        }
+        throw new IOException("Too many redirects while probing " + start);
     }
 
     public HttpProbeResult probe(URI uri, Map<String, String> headers) throws IOException, InterruptedException {
-        HttpRequest.Builder headReq = HttpRequest.newBuilder(uri)
-                .timeout(Duration.ofSeconds(20))
-                .method("HEAD", HttpRequest.BodyPublishers.noBody());
-        applyHeaders(headReq, headers);
-
-        HttpResponse<Void> headResp = httpClient.send(headReq.build(), HttpResponse.BodyHandlers.discarding());
-        URI finalUri = headResp.uri();
+        Exchange<Void> head = exchange("HEAD", uri, headers, null, HttpResponse.BodyHandlers.discarding());
+        HttpResponse<Void> headResp = head.response();
+        URI finalUri = head.uri();
+        Map<String, String> finalHeaders = head.headers();
+        String validator = extractValidator(headResp.headers());
         long contentLength = parseContentLength(headResp.headers());
         boolean acceptRanges = isAcceptRangesBytes(headResp.headers());
         String fileName = extractFileName(headResp.headers(), finalUri);
 
         // Fallback: probe with a 1-byte GET Range request when HEAD omits range support or size
         if (!acceptRanges || contentLength <= 0 || headResp.statusCode() >= 400) {
-            HttpRequest.Builder rangeReq = HttpRequest.newBuilder(uri)
-                    .timeout(Duration.ofSeconds(20))
-                    .header("Range", "bytes=0-0")
-                    .GET();
-            applyHeaders(rangeReq, headers);
-
-            HttpResponse<InputStream> rangeResp = httpClient.send(rangeReq.build(), HttpResponse.BodyHandlers.ofInputStream());
+            Exchange<InputStream> ranged = exchange("GET", uri, headers, "bytes=0-0", HttpResponse.BodyHandlers.ofInputStream());
+            HttpResponse<InputStream> rangeResp = ranged.response();
             try (InputStream ignored = rangeResp.body()) {
-                finalUri = rangeResp.uri();
+                finalUri = ranged.uri();
+                finalHeaders = ranged.headers();
+                if (validator == null) {
+                    validator = extractValidator(rangeResp.headers());
+                }
                 if (fileName == null || fileName.isBlank()) {
                     fileName = extractFileName(rangeResp.headers(), finalUri);
                 }
@@ -76,7 +150,69 @@ public class HttpRangeClient {
             }
         }
 
-        return new HttpProbeResult(finalUri, contentLength, acceptRanges, fileName);
+        // Headers already stripped hop-by-hop; add the If-Range validator for every later request.
+        Map<String, String> effective = headersForFinalUri(finalUri, finalUri, finalHeaders, validator);
+        return new HttpProbeResult(finalUri, contentLength, acceptRanges, fileName, effective, validator);
+    }
+
+    /**
+     * Builds the header set used for all requests to the post-redirect URI: credentials are dropped when the
+     * redirect crossed origins (otherwise a bearer token leaks to a CDN / breaks presigned URLs), and an
+     * If-Range validator is added so a changed remote file is detected instead of silently mixed in.
+     */
+    static Map<String, String> headersForFinalUri(URI original, URI finalUri, Map<String, String> headers, String validator) {
+        Map<String, String> out = new LinkedHashMap<>();
+        boolean sameOrigin = sameOrigin(original, finalUri);
+        if (headers != null) {
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+                if (e.getKey() == null || e.getValue() == null) {
+                    continue;
+                }
+                if (!sameOrigin && isSensitiveHeader(e.getKey())) {
+                    continue;
+                }
+                out.put(e.getKey(), e.getValue());
+            }
+        }
+        if (validator != null) {
+            out.put("If-Range", validator);
+        }
+        return Map.copyOf(out);
+    }
+
+    static boolean sameOrigin(URI a, URI b) {
+        if (a == null || b == null) {
+            return true;
+        }
+        return String.valueOf(a.getScheme()).equalsIgnoreCase(String.valueOf(b.getScheme()))
+                && String.valueOf(a.getHost()).equalsIgnoreCase(String.valueOf(b.getHost()))
+                && effectivePort(a) == effectivePort(b);
+    }
+
+    private static int effectivePort(URI u) {
+        if (u.getPort() != -1) {
+            return u.getPort();
+        }
+        return "https".equalsIgnoreCase(u.getScheme()) ? 443 : 80;
+    }
+
+    static boolean isSensitiveHeader(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        for (String marker : SENSITIVE_HEADER_MARKERS) {
+            if (n.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Strong ETag if present (weak ETags are not valid in If-Range), otherwise Last-Modified. */
+    static String extractValidator(HttpHeaders headers) {
+        Optional<String> etag = headers.firstValue("ETag");
+        if (etag.isPresent() && !etag.get().startsWith("W/")) {
+            return etag.get();
+        }
+        return headers.firstValue("Last-Modified").orElse(null);
     }
 
     public byte[] readRange(URI uri, Map<String, String> headers, long start, int length) throws IOException, InterruptedException {
@@ -95,9 +231,9 @@ public class HttpRangeClient {
         applyHeaders(req, headers);
 
         HttpResponse<InputStream> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofInputStream());
-        try (InputStream in = resp.body()) {
-            if (resp.statusCode() == 200 && start > 0) {
-                throw new NonRetryableHttpException("Server ignored HTTP Range request (returned 200 OK for bytes " + start + "-" + end + ")");
+        try (InputStream in = new StallGuardInputStream(resp.body(), stallTimeoutMillis)) {
+            if (resp.statusCode() == 200 && (start > 0 || hasIfRange(headers))) {
+                throw new NonRetryableHttpException("Server ignored HTTP Range request or the remote file changed since it was probed (returned 200 OK for bytes " + start + "-" + end + ")");
             }
             if (resp.statusCode() == 401 || resp.statusCode() == 403 || resp.statusCode() == 404 || resp.statusCode() == 416) {
                 throw new NonRetryableHttpException("HTTP range read failed (" + resp.statusCode() + ") for bytes " + start + "-" + end);
@@ -159,11 +295,12 @@ public class HttpRangeClient {
             resp.body().close();
             throw new IOException("Transient HTTP stream status " + code + " for " + uri);
         }
-        if (startOffset > 0 && code == 200) {
+        boolean rangeRequested = startOffset > 0 || length > 0;
+        if (code == 200 && rangeRequested && (startOffset > 0 || hasIfRange(headers))) {
             resp.body().close();
-            throw new NonRetryableHttpException("Server ignored HTTP Range request (returned 200 OK)");
+            throw new NonRetryableHttpException("Server ignored HTTP Range request or the remote file changed since it was probed (returned 200 OK)");
         }
-        return resp.body();
+        return new StallGuardInputStream(resp.body(), stallTimeoutMillis);
     }
 
     @FunctionalInterface
@@ -207,6 +344,18 @@ public class HttpRangeClient {
                 }
             }
         }
+    }
+
+    private static boolean hasIfRange(Map<String, String> headers) {
+        if (headers == null) {
+            return false;
+        }
+        for (String k : headers.keySet()) {
+            if (k != null && k.equalsIgnoreCase("If-Range")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static long parseContentLength(HttpHeaders headers) {

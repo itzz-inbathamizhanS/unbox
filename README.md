@@ -121,9 +121,11 @@ unbox unpack D:\Downloads\pack.zip.001 -o D:\Out -y
 ## Troubleshooting & Safety FAQ
 
 * **What if my internet drops at 140 GB?**  
-  Unbox writes completed files and 16 MB chunk checkpoints to `.unbox-journal` and stages partial downloads in `.unbox-part`. Simply run the exact same command/URL again to resume without re-downloading completed chunks.
+  Unbox writes completed files and 16 MB chunk checkpoints to `.unbox-journal` and stages partial downloads in `.unbox-part`. Run the exact same command/URL again to resume. Large `STORED` ZIP entries resume at chunk granularity; other ZIP entries restart from the interrupted entry; `.tar.*` streams must be re-read from the start (finished entries are skipped, not re-extracted). If the remote file changed in the meantime (different `ETag`/`Last-Modified`), the journal is discarded and the job restarts from scratch. Credentials in `--header` values are not sent to a different host after a redirect, and a connection that stalls mid-download fails after 60 s (`-Dunbox.http.stallTimeoutSeconds` to change) instead of hanging.
 * **What if a file inside my `.zip` gets corrupted on the network?**  
-  Every extracted entry is staged in `.unbox-part` and verified against its `CRC32` checksum before promoting to the final filename or deleting any source data.
+  Every extracted ZIP, 7z and split-ZIP entry is staged in `.unbox-part` and verified against its `CRC32` before it is promoted to its final filename (WinZip-AES entries are authenticated by their HMAC instead). `.tar.*` has no per-entry checksum, so only the compression container's own checks apply. Before any in-place job deletes the rest of the source archive, the extracted files are also checked against the archive's index (existence and size); on a mismatch nothing further is deleted.
+* **Is shrinking an archive in place resumable?**  
+  **No.** Once archive data has been freed the archive is no longer intact (a ZIP loses its central directory, a `.tar.gz` its stream header). If a shrink is interrupted (cancel, crash, power loss, disk full) the not-yet-extracted remainder may be unrecoverable; Unbox refuses to "resume" such a job and tells you why. Extracted files are fsynced before the matching source bytes are freed, but only use in-place shrinking on archives you can re-download, or pass `--keep-archive`.
 * **Can I shrink `.tar.gz` or `.7z` on a FAT32 or exFAT USB drive?**  
   Windows sparse cluster deallocation (`FSCTL_SET_ZERO_DATA`) requires **NTFS** or **ReFS** (and on Linux requires `ext4`/`xfs`/`btrfs`/`f2fs`). `Check Space` automatically detects filesystem capability and warns you before touching your archive.
 * **Why does a 100 Mbps connection show ~11–12 MB/s?**  

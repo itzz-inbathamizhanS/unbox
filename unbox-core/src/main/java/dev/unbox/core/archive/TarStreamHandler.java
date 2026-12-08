@@ -90,12 +90,25 @@ final class TarStreamHandler {
                     continue;
                 }
 
+                if (entry.isSymbolicLink() || entry.isLink()) {
+                    // Links are not recreated (a symlink could point outside the output folder), and writing an
+                    // empty regular file in its place would silently corrupt the result, so skip and say so.
+                    reporter.emitNow(name, "Skipped " + (entry.isSymbolicLink() ? "symlink " : "hard link ")
+                            + name + " -> " + entry.getLinkName());
+                    continue;
+                }
+
                 Path target = UnboxUtils.safeResolve(options.outputDir(), name);
                 if (entry.isDirectory()) {
                     Files.createDirectories(target);
                 } else {
                     reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
                     ExtractionSupport.copyStream(tarIn, target, control, null, reporter, name);
+                    try {
+                        Files.setLastModifiedTime(target, entry.getLastModifiedTime());
+                    } catch (IOException | RuntimeException ignored) {
+                        // timestamps are best-effort
+                    }
                 }
 
                 long freed = holePunchStream != null ? holePunchStream.getBytesFreed() : 0L;

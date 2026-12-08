@@ -45,6 +45,8 @@ public class UnboxEngine {
      */
     public RemoteArchivePreview listRemote(URI uri, UnboxOptions options) throws IOException, InterruptedException {
         HttpProbeResult probe = httpClient.probe(uri, options.headers());
+        // From here on talk to the post-redirect host with credentials stripped if it is a different origin
+        options = options.withHeaders(probe.effectiveHeaders(options.headers()));
         ArchiveFormat format = ArchiveFormat.detectFromName(probe.fileName());
         if (format == ArchiveFormat.UNKNOWN) {
             format = ArchiveFormat.detectFromName(uri.toString());
@@ -109,6 +111,9 @@ public class UnboxEngine {
         reporter.emitNow("", "Probing remote archive...");
 
         HttpProbeResult probe = httpClient.probe(uri, options.headers());
+        // From here on talk to the post-redirect host with credentials stripped if it is a different origin,
+        // and send If-Range so a file that changed since the probe is rejected instead of silently mixed in.
+        options = options.withHeaders(probe.effectiveHeaders(options.headers()));
         ArchiveFormat format = ArchiveFormat.detectFromName(probe.fileName());
         if (format == ArchiveFormat.UNKNOWN) {
             format = ArchiveFormat.detectFromName(uri.toString());
@@ -119,7 +124,8 @@ public class UnboxEngine {
         }
 
         Path journalPath = JournalStore.journalPathFor(options.outputDir(), uri.toString());
-        UnboxJournal journal = loadOrCreateJournal(journalPath, uri.toString(), options, "REMOTE_STREAM");
+        UnboxJournal journal = loadOrCreateJournal(journalPath, uri.toString(), options, "REMOTE_STREAM",
+                probe.validator(), reporter);
 
         try {
             if (format == ArchiveFormat.ZIP) {
@@ -213,6 +219,8 @@ public class UnboxEngine {
             throw new IOException("Archive not found: " + abs);
         }
 
+        refuseToResumeDestroyedArchive(abs, options);
+
         ArchiveFormat format = detectLocalFormat(abs);
         long totalArchiveSize = computeTotalLocalArchiveSize(abs, format);
         List<ArchiveEntryInfo> entries = listLocalSafe(abs, format, options.password());
@@ -232,6 +240,8 @@ public class UnboxEngine {
         UnboxJournal journal = loadOrCreateJournal(journalPath, abs.toString(), options, "LOCAL_SHRINK");
 
         var reporter = new ExtractionSupport.ProgressReporter(listener, preflight.estimatedOutputBytes(), entries.size());
+        // fsync every extracted file before the matching part of the source is freed
+        reporter.setDurableOutputs(!options.keepArchive());
         reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
         reporter.emitNow("", "Starting in-place extraction (" + preflight.strategy() + ")...");
 
@@ -276,7 +286,7 @@ public class UnboxEngine {
                             Files.createDirectories(target);
                         } else {
                             try (InputStream in = zipFile.getInputStream(ze)) {
-                                ExtractionSupport.copyStream(in, target, control, null, reporter, ze.getName());
+                                ExtractionSupport.copyStreamVerified(in, target, ze.getCrc(), control, null, reporter, ze.getName());
                             }
                         }
                         if (options.selectedEntries() == null && i + 1 < splitEntries.size()) {
@@ -297,6 +307,10 @@ public class UnboxEngine {
             } else if (format == ArchiveFormat.RAR || format == ArchiveFormat.SPLIT_RAR) {
                 byte[] magic = RarHandler.readHead(abs);
                 if (RarHandler.isRar5(magic)) {
+                    if (options.selectedEntries() != null) {
+                        throw new IOException("Selective extraction is not supported for RAR5 archives: the external "
+                                + "7-Zip/UnRAR fallback always extracts everything.");
+                    }
                     RarHandler.extractRar5WithSystemTool(abs, options.outputDir(), options.password());
                 } else {
                     try (InPlaceShrinkChannel ch = new InPlaceShrinkChannel(abs, options.keepArchive());
@@ -311,6 +325,9 @@ public class UnboxEngine {
             }
 
             if (!options.keepArchive() && options.selectedEntries() == null) {
+                reporter.setPhase(ProgressSnapshot.Phase.VERIFYING);
+                reporter.emitNow("", "Verifying extracted files against the archive index...");
+                ManifestVerifier.verify(entries, options.outputDir());
                 deletedSource = cleanupPathsAfterVerification(splitPartsToCleanup);
                 bytesFreed = Math.max(bytesFreed, totalArchiveSize);
             }
@@ -419,15 +436,59 @@ public class UnboxEngine {
     }
 
     private static UnboxJournal loadOrCreateJournal(Path journalPath, String source, UnboxOptions options, String mode) throws IOException {
+        return loadOrCreateJournal(journalPath, source, options, mode, null, null);
+    }
+
+    /**
+     * Local in-place shrinking frees archive bytes as it goes. If such a job was interrupted, the archive is no
+     * longer a valid archive (ZIP lost its central directory, tar.* lost its stream header, ...), so "resuming"
+     * would fail in confusing ways or worse. Say so clearly before touching anything.
+     */
+    private static void refuseToResumeDestroyedArchive(Path archive, UnboxOptions options) {
+        if (!options.resume() || options.keepArchive()) {
+            return;
+        }
+        Path journalPath = JournalStore.journalPathFor(options.outputDir(), archive.toString());
+        UnboxJournal previous;
+        try {
+            previous = JournalStore.load(journalPath).orElse(null);
+        } catch (IOException unreadable) {
+            return;
+        }
+        if (previous != null && !previous.completed && "LOCAL_SHRINK".equals(previous.mode) && previous.archiveBytesFreed > 0) {
+            throw new IllegalStateException("A previous in-place shrink of '" + archive.getFileName() + "' was interrupted after "
+                    + UnboxUtils.formatBytes(previous.archiveBytesFreed) + " of the archive had already been freed, so it "
+                    + "is no longer an intact archive and cannot be resumed automatically. Files extracted before the "
+                    + "interruption are in '" + options.outputDir() + "'. If you want to try anyway, delete '"
+                    + journalPath.getFileName() + "' from that folder and run again.");
+        }
+    }
+
+    private static UnboxJournal loadOrCreateJournal(
+            Path journalPath, String source, UnboxOptions options, String mode,
+            String remoteValidator, ExtractionSupport.ProgressReporter reporter
+    ) throws IOException {
         if (options.resume()) {
             var existing = JournalStore.load(journalPath);
             if (existing.isPresent() && !existing.get().completed) {
-                return existing.get();
+                UnboxJournal prior = existing.get();
+                boolean remoteChanged = remoteValidator != null && prior.remoteValidator != null
+                        && !remoteValidator.equals(prior.remoteValidator);
+                if (!remoteChanged) {
+                    if (prior.remoteValidator == null) {
+                        prior.remoteValidator = remoteValidator;
+                    }
+                    return prior;
+                }
+                if (reporter != null) {
+                    reporter.emitNow("", "The remote file changed since the previous run - restarting from scratch");
+                }
             }
         }
         UnboxJournal fresh = new UnboxJournal();
         fresh.jobId = UUID.randomUUID().toString();
-        fresh.source = source;
+        fresh.source = UnboxUtils.redactUrl(source);
+        fresh.remoteValidator = remoteValidator;
         fresh.outputDir = options.outputDir().toAbsolutePath().normalize().toString();
         fresh.mode = mode;
         return fresh;

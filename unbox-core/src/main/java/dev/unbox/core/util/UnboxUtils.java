@@ -29,6 +29,27 @@ public final class UnboxUtils {
     }
 
     /**
+     * Strips credentials from a URL before it is written to disk or logs: removes user-info, query and fragment
+     * (presigned URLs and API links commonly carry secrets there). Non-URL strings (local paths) are returned as-is.
+     */
+    public static String redactUrl(String source) {
+        if (source == null || !(source.startsWith("http://") || source.startsWith("https://"))) {
+            return source;
+        }
+        try {
+            java.net.URI u = java.net.URI.create(source);
+            return new java.net.URI(u.getScheme(), null, u.getHost(), u.getPort(), u.getPath(), null, null).toString();
+        } catch (Exception e) {
+            int cut = source.length();
+            for (char c : new char[]{'?', '#'}) {
+                int i = source.indexOf(c);
+                if (i >= 0) cut = Math.min(cut, i);
+            }
+            return source.substring(0, cut);
+        }
+    }
+
+    /**
      * Resolves an archive entry path safely under outputDir, preventing ZipSlip traversal.
      */
     public static Path safeResolve(Path outputDir, String entryName) throws IOException {

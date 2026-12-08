@@ -125,7 +125,7 @@ final class RarHandler {
             cmd.add(rarPath.toAbsolutePath().toString());
         } else {
             cmd.add(rarPath.toAbsolutePath().toString());
-            cmd.add(outputDir.toAbsolutePath() + "\\");
+            cmd.add(outputDir.toAbsolutePath() + java.io.File.separator);
         }
         Process process = new ProcessBuilder(cmd).redirectErrorStream(true).start();
         String output = new String(process.getInputStream().readAllBytes());

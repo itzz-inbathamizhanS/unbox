@@ -19,5 +19,7 @@ public final class UnboxJournal {
     public long tailTruncatedTo = -1L;
     public Set<String> completedEntries = new LinkedHashSet<>();
     public Map<String, Set<Integer>> completedChunks = new LinkedHashMap<>();
+    /** Strong ETag / Last-Modified of the remote file when the job started; a mismatch on resume discards the journal. */
+    public String remoteValidator;
     public boolean completed;
 }
