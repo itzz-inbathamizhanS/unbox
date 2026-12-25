@@ -114,7 +114,7 @@ class UnboxSafetyTest {
     }
 
     @Test
-    void tarLinksAreSkippedInsteadOfBecomingEmptyFiles() throws Exception {
+    void tarLinksAreRecreatedNotFakedAsEmptyFiles() throws Exception {
         Path tgz = tempDir.resolve("links.tar.gz");
         try (var gz = new GzipCompressorOutputStream(Files.newOutputStream(tgz));
              var tos = new TarArchiveOutputStream(gz)) {
@@ -138,6 +138,7 @@ class UnboxSafetyTest {
 
         assertTrue(res.success());
         assertEquals("real file", Files.readString(out.resolve("real.txt")));
-        assertFalse(Files.exists(out.resolve("link.txt")), "a link must not be faked as an empty regular file");
+        assertTrue(Files.isSymbolicLink(out.resolve("link.txt")), "a link must not be faked as a regular file");
+        assertEquals("real file", Files.readString(out.resolve("link.txt")));
     }
 }

@@ -84,6 +84,12 @@ public final class NtfsSparseSupport {
                     return (Integer.toUnsignedLong(high.getValue()) << 32) | Integer.toUnsignedLong(low);
                 }
             }
+            if (IS_LINUX) {
+                long physical = linuxAllocatedBytes(file);
+                if (physical >= 0) {
+                    return physical;
+                }
+            }
             return Files.size(file);
         } catch (IOException e) {
             return 0L;
@@ -157,6 +163,28 @@ public final class NtfsSparseSupport {
         } finally {
             Kernel32Ext.INSTANCE.CloseHandle(handle);
         }
+    }
+
+    /** st_blocks * 512 via statx(2), whose struct layout is the same on every architecture. -1 if unavailable. */
+    private static long linuxAllocatedBytes(Path file) {
+        final int AT_FDCWD = -100;
+        final int STATX_BLOCKS = 0x400;
+        try {
+            Memory buf = new Memory(256);
+            buf.clear();
+            int rc = LinuxStatx.INSTANCE.statx(AT_FDCWD, file.toAbsolutePath().toString(), 0, STATX_BLOCKS, buf);
+            if (rc != 0 || (buf.getInt(0) & STATX_BLOCKS) == 0) {
+                return -1L;
+            }
+            return buf.getLong(48) * 512L;
+        } catch (UnsatisfiedLinkError e) {
+            return -1L;
+        }
+    }
+
+    private interface LinuxStatx extends com.sun.jna.Library {
+        LinuxStatx INSTANCE = Native.load("c", LinuxStatx.class);
+        int statx(int dirfd, String pathname, int flags, int mask, Pointer statxbuf);
     }
 
     private static long punchLinuxHole(Path file, long offset, long length) {
