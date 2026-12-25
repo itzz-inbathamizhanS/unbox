@@ -5,7 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.2.0] - 2026-12-25
+
+### Fixed
+
+- **Data loss with 7z archives.** Extracting a `.7z` or `.7z.001` archive in place could erase the archive
+  before its files were extracted, when it starts with a folder or an empty file and is larger than the
+  hole-punch chunk (64 MB) or its volumes. Most archives made from a folder do. Version 0.1.0 is affected:
+  use `--keep-archive` there, or update.
+- The free-space check for split ZIP, 7z, split 7z and TAR archives now uses the highest space needed during
+  the run. It could say that an archive fits when it did not. For some well-compressed 7z archives it now asks
+  for more space than is used.
+
+### Changed
+
+- New desktop design: a new job on the left and all jobs on the right, with a plan that compares the space the
+  usual way needs with what Unbox needs.
+- Local files are checked for space automatically, and links only on request.
+- Clearing a local archive, or cancelling while it is being cleared, asks for confirmation first.
+- Finished jobs show warnings and say when the archive was kept.
+- The light or dark theme is remembered, and the font and app icons are bundled.
+
+## [0.1.0] - 2026-12-25
 
 First release. Requires Java 21 to build.
 
