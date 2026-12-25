@@ -8,11 +8,13 @@ import dev.unbox.core.model.ProgressSnapshot;
 import dev.unbox.core.model.RemoteArchivePreview;
 import dev.unbox.core.model.UnboxOptions;
 import dev.unbox.core.model.UnboxResult;
+import dev.unbox.core.preflight.PreflightAnalyzer;
 import jakarta.annotation.PreDestroy;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
@@ -36,6 +38,10 @@ public class UnboxJobService {
         public final String source;
         public final boolean remote;
         public final Path outputDir;
+        /** Size of a local archive when the job started; 0 when unknown or remote. */
+        public final long archiveBytes;
+        /** True when the source archive is left as it is. */
+        public final boolean keepArchive;
         public final JobControl control = new JobControl();
         public volatile ProgressSnapshot progress = new ProgressSnapshot(
                 ProgressSnapshot.Phase.PROBING, "", 0, -1, 0, 0, 0, 0, "Queued..."
@@ -45,6 +51,12 @@ public class UnboxJobService {
         public volatile String error;
 
         UnboxJob(String title, String source, boolean remote, Path outputDir) {
+            this(title, source, remote, outputDir, 0L, false);
+        }
+
+        UnboxJob(String title, String source, boolean remote, Path outputDir, long archiveBytes, boolean keepArchive) {
+            this.archiveBytes = archiveBytes;
+            this.keepArchive = keepArchive;
             this.title = title;
             this.source = source;
             this.remote = remote;
@@ -52,8 +64,20 @@ public class UnboxJobService {
         }
     }
 
+    /** A local archive's space report, computed for the given keep choice, with its listing. */
+    public record LocalCheck(PreflightReport report, List<ArchiveEntryInfo> entries) {
+        public boolean encrypted() {
+            return entries.stream().anyMatch(e -> !e.directory() && e.encrypted());
+        }
+    }
+
     public void addDisplayJobForTest(String title, String source, boolean remote, Path outputDir, ProgressSnapshot snapshot) {
-        UnboxJob job = new UnboxJob(title, source, remote, outputDir);
+        addDisplayJobForTest(title, source, remote, outputDir, snapshot, 0L, false);
+    }
+
+    public void addDisplayJobForTest(String title, String source, boolean remote, Path outputDir, ProgressSnapshot snapshot,
+                                     long archiveBytes, boolean keepArchive) {
+        UnboxJob job = new UnboxJob(title, source, remote, outputDir, archiveBytes, keepArchive);
         job.progress = snapshot;
         jobs.add(0, job);
         notifyChanged();
@@ -85,10 +109,24 @@ public class UnboxJobService {
         return engine.checkLocal(archive, outDir, password);
     }
 
+    public LocalCheck checkLocal(Path archive, Path outDir, String password, boolean keepArchive) throws IOException {
+        PreflightReport report = engine.checkLocal(archive, outDir, password);
+        List<ArchiveEntryInfo> entries;
+        try {
+            entries = engine.listLocal(archive, password);
+        } catch (IOException unlisted) {
+            entries = List.of();
+        }
+        if (keepArchive) {
+            report = PreflightAnalyzer.analyzeLocal(archive.toAbsolutePath().normalize(), outDir, report.format(),
+                    report.archiveSizeBytes(), entries, true);
+        }
+        return new LocalCheck(report, entries);
+    }
+
     public UnboxJob submitRemote(URI uri, UnboxOptions options) {
-        String name = uri.getPath() != null && !uri.getPath().isBlank()
-                ? Path.of(uri.getPath()).getFileName().toString()
-                : uri.toString();
+        String path = uri.getPath() == null ? "" : uri.getPath().replaceAll("/+$", "");
+        String name = path.isBlank() ? uri.toString() : path.substring(path.lastIndexOf('/') + 1);
         UnboxJob job = new UnboxJob("Stream: " + name, uri.toString(), true, options.outputDir());
         jobs.add(0, job);
         notifyChanged();
@@ -101,7 +139,7 @@ public class UnboxJobService {
                 }, job.control);
             } catch (Exception e) {
                 boolean cancelled = job.control.isCancelled() || e instanceof java.util.concurrent.CancellationException;
-                job.error = cancelled ? null : e.getMessage();
+                job.error = cancelled ? null : reason(e);
                 job.progress = new ProgressSnapshot(
                         cancelled ? ProgressSnapshot.Phase.CANCELLED : ProgressSnapshot.Phase.FAILED,
                         job.progress.currentEntry(),
@@ -111,7 +149,7 @@ public class UnboxJobService {
                         job.progress.entriesDone(),
                         job.progress.totalEntries(),
                         0,
-                        cancelled ? "Cancelled" : e.getMessage()
+                        cancelled ? "Cancelled" : job.error
                 );
             } finally {
                 notifyChanged();
@@ -121,7 +159,19 @@ public class UnboxJobService {
     }
 
     public UnboxJob submitLocal(Path archive, UnboxOptions options) {
-        UnboxJob job = new UnboxJob("Shrink & Unpack: " + archive.getFileName(), archive.toString(), false, options.outputDir());
+        long size;
+        try {
+            size = Files.size(archive);
+        } catch (IOException e) {
+            size = 0L;
+        }
+        return submitLocal(archive, options, size);
+    }
+
+    /** @param archiveBytes total size of the archive, including every part of a split one */
+    public UnboxJob submitLocal(Path archive, UnboxOptions options, long archiveBytes) {
+        UnboxJob job = new UnboxJob("Shrink & Unpack: " + archive.getFileName(), archive.toString(), false,
+                options.outputDir(), archiveBytes, options.keepArchive());
         jobs.add(0, job);
         notifyChanged();
 
@@ -133,7 +183,7 @@ public class UnboxJobService {
                 }, job.control);
             } catch (Exception e) {
                 boolean cancelled = job.control.isCancelled() || e instanceof java.util.concurrent.CancellationException;
-                job.error = cancelled ? null : e.getMessage();
+                job.error = cancelled ? null : reason(e);
                 job.progress = new ProgressSnapshot(
                         cancelled ? ProgressSnapshot.Phase.CANCELLED : ProgressSnapshot.Phase.FAILED,
                         job.progress.currentEntry(),
@@ -143,13 +193,19 @@ public class UnboxJobService {
                         job.progress.entriesDone(),
                         job.progress.totalEntries(),
                         0,
-                        cancelled ? "Cancelled" : e.getMessage()
+                        cancelled ? "Cancelled" : job.error
                 );
             } finally {
                 notifyChanged();
             }
         });
         return job;
+    }
+
+    private static String reason(Exception e) {
+        String message = e.getMessage();
+        return message == null || message.isBlank()
+                ? "Unpacking stopped unexpectedly (" + e.getClass().getSimpleName() + ")." : message;
     }
 
     public void togglePause(UnboxJob job) {
