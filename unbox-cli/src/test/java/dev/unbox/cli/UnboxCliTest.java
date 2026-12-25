@@ -3,6 +3,8 @@ package dev.unbox.cli;
 import org.junit.jupiter.api.Test;
 import picocli.CommandLine;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.util.List;
 import java.util.Map;
 
@@ -22,5 +24,20 @@ class UnboxCliTest {
         assertTrue(cmd.getSubcommands().containsKey("unpack"));
         assertTrue(cmd.getSubcommands().containsKey("list"));
         assertTrue(cmd.getSubcommands().containsKey("check"));
+    }
+
+    @Test
+    void failuresPrintOneLineAndNoStackTraceWithoutDebug() {
+        for (boolean debug : new boolean[]{false, true}) {
+            StringWriter err = new StringWriter();
+            CommandLine cmd = UnboxCliApplication.commandLine().setErr(new PrintWriter(err));
+            String[] args = debug ? new String[]{"list", "no-such-file.zip", "--debug"}
+                    : new String[]{"list", "no-such-file.zip"};
+            assertEquals(1, cmd.execute(args));
+            assertEquals(debug, err.toString().contains("\tat "), err.toString());
+            if (!debug) {
+                assertEquals(1, err.toString().strip().lines().count(), err.toString());
+            }
+        }
     }
 }

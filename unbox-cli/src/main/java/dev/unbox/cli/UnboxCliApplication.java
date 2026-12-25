@@ -41,9 +41,29 @@ import java.util.concurrent.Callable;
 )
 public class UnboxCliApplication implements Runnable {
 
+    @Option(names = {"--debug"}, scope = CommandLine.ScopeType.INHERIT, description = "Show stack traces for errors")
+    boolean debug;
+
     public static void main(String[] args) {
-        int code = new CommandLine(new UnboxCliApplication()).execute(args);
+        int code = commandLine().execute(args);
         System.exit(code);
+    }
+
+    static CommandLine commandLine() {
+        UnboxCliApplication app = new UnboxCliApplication();
+        CommandLine cli = new CommandLine(app);
+        cli.setExecutionExceptionHandler((ex, command, parsed) -> {
+            if (app.debug) {
+                ex.printStackTrace(command.getErr());
+            } else {
+                String message = ex.getMessage() == null ? ex.getClass().getSimpleName()
+                        : ex.getMessage().replaceAll("\\s*\\R\\s*", " ");
+                command.getErr().println("Error: " + message);
+            }
+            command.getErr().flush();
+            return 1;
+        });
+        return cli;
     }
 
     @Override
@@ -62,6 +82,10 @@ public class UnboxCliApplication implements Runnable {
             }
         }
         return map;
+    }
+
+    static void printWarnings(UnboxResult result) {
+        result.warnings().forEach(w -> System.err.println("WARNING: " + w));
     }
 
     static Set<String> toSelectedSet(List<String> only) {
@@ -111,6 +135,7 @@ public class UnboxCliApplication implements Runnable {
             System.out.println("Streaming from: " + url);
             UnboxResult res = engine.extractRemote(URI.create(url), opts, new TerminalProgressRenderer(), control);
             System.out.println(res.message());
+            printWarnings(res);
             System.out.println("Archive space skipped on disk: " + UnboxUtils.formatBytes(res.archiveBytesFreedOrSaved()));
             return res.success() ? 0 : 1;
         }
@@ -178,6 +203,7 @@ public class UnboxCliApplication implements Runnable {
 
             UnboxResult res = engine.extractLocalInPlace(archivePath, opts, new TerminalProgressRenderer(), control);
             System.out.println(res.message());
+            printWarnings(res);
             System.out.println("Space freed from archive: " + UnboxUtils.formatBytes(res.archiveBytesFreedOrSaved()));
             return res.success() ? 0 : 1;
         }
