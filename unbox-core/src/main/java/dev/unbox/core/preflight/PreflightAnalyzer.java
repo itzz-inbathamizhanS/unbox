@@ -1,5 +1,7 @@
 package dev.unbox.core.preflight;
 
+import dev.unbox.core.archive.SplitSeekableChannel;
+import dev.unbox.core.fs.InPlaceShrinkChannel;
 import dev.unbox.core.fs.NtfsSparseSupport;
 import dev.unbox.core.model.ArchiveEntryInfo;
 import dev.unbox.core.model.ArchiveFormat;
@@ -14,6 +16,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.LongUnaryOperator;
 
 /**
  * Evaluates free disk space vs estimated extracted payload and picks the safest shrink strategy.
@@ -104,6 +107,86 @@ public final class PreflightAnalyzer {
         return peak;
     }
 
+    /**
+     * Highest extra disk usage while entries of a split ZIP are unpacked front to back: a volume goes only once the
+     * next entry starts far enough past its end, and the last ones only after verification.
+     */
+    private static long splitZipPeakBytes(List<ArchiveEntryInfo> entries, List<Long> volumeSizes) {
+        List<ArchiveEntryInfo> frontFirst = new ArrayList<>(entries);
+        frontFirst.sort(Comparator.comparingLong(ArchiveEntryInfo::dataOffset));
+        long written = 0;
+        long freed = 0;
+        long peak = 0;
+        for (ArchiveEntryInfo e : frontFirst) {
+            // The volumes passed when this entry's header was reached are already gone
+            freed = Math.max(freed, volumesPassed(volumeSizes, e.dataOffset()));
+            written += e.safeUncompressedSize();
+            peak = Math.max(peak, written - freed);
+        }
+        return peak;
+    }
+
+    private static long volumesPassed(List<Long> volumeSizes, long position) {
+        long end = 0;
+        long passed = 0;
+        for (long size : volumeSizes) {
+            end += size;
+            if (position >= end + SplitSeekableChannel.CLEANUP_MARGIN_BYTES) {
+                passed += size;
+            }
+        }
+        return passed;
+    }
+
+    /**
+     * Upper bound on the extra disk usage while a 7z archive is extracted. Entry offsets are not known, so the read
+     * position after an entry is bounded from below by what is left: the entries still to come cannot occupy much more
+     * compressed space than their own size. Something is freed only between entries.
+     *
+     * @param freedAt bytes certainly freed once the read position has reached the given offset
+     */
+    private static long sevenZipPeakBytes(List<ArchiveEntryInfo> entries, long archiveSize, LongUnaryOperator freedAt) {
+        // The header at the end of the archive holds the names and per-file fields, but no entry data
+        long header = 1024L * 1024L;
+        long remaining = 0;
+        for (ArchiveEntryInfo e : entries) {
+            header += 128L + 2L * e.name().length();
+            remaining += e.safeUncompressedSize();
+        }
+        long written = 0;
+        long freed = 0;
+        long peak = 0;
+        for (ArchiveEntryInfo e : entries) {
+            long size = e.safeUncompressedSize();
+            written += size;
+            remaining -= size;
+            peak = Math.max(peak, written - freed);
+            if (size > 0) {
+                // 1/32 is well above what LZMA, BZip2 or Deflate add to data they cannot compress
+                long left = remaining + remaining / 32 + 32L * entries.size();
+                freed = Math.max(freed, freedAt.applyAsLong(Math.max(0L, archiveSize - header - left)));
+            }
+        }
+        return peak;
+    }
+
+    /** The size the 7z start header gives for the archive, so that appended data is not counted as freeable. */
+    private static long sevenZipLength(Path archivePath, long archiveSize) {
+        try (java.io.InputStream in = Files.newInputStream(archivePath)) {
+            byte[] h = in.readNBytes(32);
+            if (h.length == 32 && h[0] == '7' && h[1] == 'z') {
+                java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(h).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                long end = 32L + b.getLong(12) + b.getLong(20);
+                if (end > 32L && end < archiveSize) {
+                    return end;
+                }
+            }
+        } catch (IOException ignored) {
+            // the size on disk is used
+        }
+        return archiveSize;
+    }
+
     public static PreflightReport analyzeLocal(
             Path archivePath,
             Path outputDir,
@@ -130,6 +213,25 @@ public final class PreflightAnalyzer {
             boolean midEntryFreeing,
             long chunkBytes
     ) throws IOException {
+        return analyzeLocal(archivePath, outputDir, format, archiveSizeBytes, entries, keepArchive,
+                midEntryFreeing, chunkBytes, List.of());
+    }
+
+    /**
+     * @param volumeSizes sizes of a split set's volumes in order; without them no space is assumed to be freed while a
+     *                    split archive is being extracted
+     */
+    public static PreflightReport analyzeLocal(
+            Path archivePath,
+            Path outputDir,
+            ArchiveFormat format,
+            long archiveSizeBytes,
+            List<ArchiveEntryInfo> entries,
+            boolean keepArchive,
+            boolean midEntryFreeing,
+            long chunkBytes,
+            List<Long> volumeSizes
+    ) throws IOException {
         long freeSpace = getUsableSpace(outputDir);
         long totalOutput = entries.stream().mapToLong(ArchiveEntryInfo::safeUncompressedSize).sum();
         long largest = entries.stream().mapToLong(ArchiveEntryInfo::safeUncompressedSize).max().orElse(0L);
@@ -142,7 +244,6 @@ public final class PreflightAnalyzer {
 
         // Freed archive bytes only help the output drive if the archive lives on that same drive
         boolean sameVolume = sameFileStore(archivePath, outputDir);
-        long credit = sameVolume ? archiveSizeBytes : 0L;
 
         List<String> warnings = new ArrayList<>();
         PreflightReport.ShrinkStrategy strategy;
@@ -166,7 +267,16 @@ public final class PreflightAnalyzer {
                     + "free space is required.");
         } else if (format.isSplit()) {
             strategy = PreflightReport.ShrinkStrategy.SPLIT_PART_CLEANUP;
-            extraNeeded = Math.max(0L, estimatedOutput - credit) + SAFETY_BUFFER_BYTES;
+            long peak = estimatedOutput;
+            if (sameVolume && !unknownSizes && !volumeSizes.isEmpty()) {
+                if (format == ArchiveFormat.SPLIT_SEVEN_Z) {
+                    peak = sevenZipPeakBytes(entries, sevenZipLength(archivePath, archiveSizeBytes),
+                            position -> volumesPassed(volumeSizes, position));
+                } else if (entries.stream().allMatch(e -> e.dataOffset() >= 0)) {
+                    peak = splitZipPeakBytes(entries, volumeSizes);
+                }
+            }
+            extraNeeded = peak + SAFETY_BUFFER_BYTES;
             feasible = freeSpace >= extraNeeded;
         } else if (format == ArchiveFormat.ZIP) {
             strategy = PreflightReport.ShrinkStrategy.REVERSE_TRUNCATE;
@@ -174,7 +284,7 @@ public final class PreflightAnalyzer {
                     && entries.stream().noneMatch(ArchiveEntryInfo::encrypted);
             long peak = sameVolume && !unknownSizes
                     ? zipPeakBytes(entries, archiveSizeBytes, punching, chunkBytes)
-                    : estimatedOutput - (sameVolume ? credit : 0L);
+                    : estimatedOutput;
             extraNeeded = Math.max(0L, peak) + SAFETY_BUFFER_BYTES;
             feasible = freeSpace >= extraNeeded;
             if (largest > freeSpace && !punching) {
@@ -184,11 +294,21 @@ public final class PreflightAnalyzer {
             }
         } else {
             strategy = PreflightReport.ShrinkStrategy.NTFS_SPARSE_HOLE_PUNCH;
-            extraNeeded = Math.max(0L, estimatedOutput - credit) + SAFETY_BUFFER_BYTES;
+            long peak = estimatedOutput;
             if (!sparseCapable) {
-                extraNeeded = estimatedOutput + SAFETY_BUFFER_BYTES;
                 warnings.add("Sparse hole-punching requires NTFS/ReFS (Windows) or ext4/xfs/btrfs (Linux); full output free space required on this drive.");
+            } else if (sameVolume && format.isTarFamily()) {
+                // Freed continuously while reading, and a compressed stream is no larger than what it decodes to, so
+                // output is never further ahead of freeing than its final difference plus the punching lag
+                long lag = chunkBytes + 2L * 1024L * 1024L + 64L * 1024L;
+                peak = Math.min(estimatedOutput, Math.max(0L, estimatedOutput - archiveSizeBytes) + lag);
+            } else if (sameVolume && format == ArchiveFormat.SEVEN_Z && !unknownSizes) {
+                // Punched between entries, a chunk at a time, always staying behind the read position
+                long lag = InPlaceShrinkChannel.READ_BEHIND_MARGIN_BYTES + chunkBytes + 128L * 1024L;
+                peak = sevenZipPeakBytes(entries, sevenZipLength(archivePath, archiveSizeBytes),
+                        position -> Math.max(0L, position - lag));
             }
+            extraNeeded = peak + SAFETY_BUFFER_BYTES;
             feasible = freeSpace >= extraNeeded;
         }
 

@@ -97,6 +97,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Download packages
         uses: actions/download-artifact@v4
         with:
@@ -113,9 +118,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          # The release notes are this version's section of the changelog.
+          awk -v heading="## [${TAG#v}]" 'index($0, "## [") == 1 { on = index($0, heading) == 1; next } on' \
+            CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no section for $TAG" >&2; exit 1; }
+          printf '\nThe packages are not code-signed. The README explains the first launch on Windows and macOS. Verify downloads against SHA256SUMS.txt.\n' >> notes.md
           gh release create "$TAG" release-assets/* \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --draft \
             --title "Unbox $TAG" \
-            --notes "See CHANGELOG.md for features and known limitations. Verify downloads against SHA256SUMS.txt."
+            --notes-file notes.md

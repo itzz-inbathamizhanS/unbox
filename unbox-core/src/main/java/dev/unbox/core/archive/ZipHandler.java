@@ -640,6 +640,9 @@ final class ZipHandler {
                 journal.totalBytesExpected = totalExpected;
             }
 
+            if (!options.keepArchive()) {
+                requireReadable(zipFile, targets);
+            }
             boolean sparseCapable = NtfsSparseSupport.isSparseSupported(zipPath);
             Set<String> handled = new HashSet<>();
             for (ZipArchiveEntry entry : targets) {
@@ -723,6 +726,36 @@ final class ZipHandler {
         }
     }
 
+    /** Fails before anything is freed if an entry could not be extracted later on. */
+    static void requireReadable(ZipFile zipFile, List<ZipArchiveEntry> entries) throws IOException {
+        for (ZipArchiveEntry entry : entries) {
+            if (entry.isDirectory()) {
+                continue;
+            }
+            if (entry.getGeneralPurposeBit().usesEncryption()) {
+                throw new IOException("Encrypted ZIP detected — provide --password to extract.");
+            }
+            if (!zipFile.canReadEntryData(entry)) {
+                throw new IOException("'" + entry.getName() + "' uses a compression method that is not supported ("
+                        + entry.getMethod() + "). Nothing was erased from the archive.");
+            }
+        }
+    }
+
+    private static void requireReadable(net.lingala.zip4j.ZipFile zipFile, List<FileHeader> headers) throws IOException {
+        for (FileHeader fh : headers) {
+            if (fh.isDirectory()) {
+                continue;
+            }
+            try (InputStream in = zipFile.getInputStream(fh)) {
+                // opening it checks the password and the compression method
+            } catch (IOException e) {
+                throw new IOException("'" + fh.getFileName() + "' cannot be extracted (" + e.getMessage()
+                        + "). Nothing was erased from the archive.", e);
+            }
+        }
+    }
+
     private static void extractLocalEncryptedZip4j(
             Path zipPath,
             UnboxOptions options,
@@ -744,6 +777,9 @@ final class ZipHandler {
             boolean shrink = !options.keepArchive() && options.selectedEntries() == null;
             long freed = 0L;
             Set<String> handled = new HashSet<>();
+            if (shrink) {
+                requireReadable(z4j, headers);
+            }
 
             for (FileHeader fh : headers) {
                 if (control != null) {

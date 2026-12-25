@@ -5,7 +5,38 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0] - Unreleased
+## [0.2.0] - 2026-12-25
+
+**Update from 0.1.0: it can destroy `.7z` files.** If you must keep using 0.1.0, always choose to keep the archive
+(`--keep-archive`) for `.7z` and `.7z.001` files.
+
+### Fixed
+
+- **Data loss with 7z archives.** Extracting a `.7z` or `.7z.001` archive in place could erase parts of the
+  archive that were still needed. It happened with archives over about 70 MB (or larger than one volume) that
+  start with a folder or an empty file, or that hold several files in one solid block. Version 0.1.0 is affected.
+- An archive that cannot be fully extracted (an unsupported compression method, a file that needs a password, or
+  a file name this system cannot store) is now refused before anything is erased from it. For ZIP and 7z, the
+  extraction used to stop halfway, after part of the archive was gone.
+- The free-space check for split ZIP, 7z, split 7z and TAR archives now uses the highest space needed during
+  the run. It could say that an archive fits when it did not. For some well-compressed 7z archives it now asks
+  for more space than is used.
+
+### Changed
+
+- New desktop design: a new job on the left and all jobs on the right, with a plan that compares the space the
+  usual way needs with what Unbox needs.
+- Local files are checked for space automatically, and links only on request.
+- Clearing a local archive, or cancelling while it is being cleared, asks for confirmation first.
+- Finished jobs show warnings and say when the archive was kept.
+- The light or dark theme is remembered, and the font and app icons are bundled.
+
+### Known limitations
+
+- 7z archives that use the BCJ2 or PPMd method are not supported and are refused. 7-Zip uses BCJ2 by default for
+  Windows programs (`.exe`, `.dll`).
+
+## [0.1.0] - 2026-12-25
 
 First release. Requires Java 21 to build.
 

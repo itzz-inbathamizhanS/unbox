@@ -31,20 +31,20 @@ Unbox solves both halves of the storage wall for archives of **any size** (50 MB
 
 ## Real-Time Simulation & Performance Proof
 
-Measured live on Windows 11 NTFS (`Java 21.0.12.1`) via [`scripts/run-simulation.ps1`](scripts/run-simulation.ps1) (full raw metrics in [`docs/benchmarks/metrics.csv`](docs/benchmarks/metrics.csv) and [`docs/benchmarks/simulation_report.md`](docs/benchmarks/simulation_report.md)):
+Times are the median of five runs of [`scripts/run-simulation.ps1`](scripts/run-simulation.ps1) on GitHub's hosted Windows machines (NTFS, `Java 21.0.13`), using the extraction code of v0.1.0. They are slower than earlier figures for local archives because Unbox now makes sure each file is safely on disk before it frees any of the archive.
 
 ![Unbox Peak Disk Comparison Chart](docs/screenshots/benchmark-disk-comparison.png)
 
 | Simulation Scenario | Elapsed Time | Network Read | Traditional Peak Disk (2×) | Unbox Peak Disk | Space Saved | Verified Outcome |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **1. 100 Mbps Throttled Stream (`80 MB` ZIP)** | 6,985 ms | 80.00 MB | 160.00 MB | **80.00 MB** | **50.0%** | **96.1 Mbps** sustained; `0 B` archive stored; `CRC32` verified |
-| **2. Dropout & Chunk Resume (`48 MB` ZIP)** | 4,329 ms | 32.00 MB (Run 2) | 96.00 MB | **48.00 MB** | **50.0%** | `.unbox-part` persisted; resumed skipping finished 16 MB chunk; `CRC32` verified |
-| **3. Selective Remote (`10%` of `100 MB` ZIP)** | 152 ms | 10.00 MB | 200.00 MB | **10.00 MB** | **95.0%** | Preview read only **1.13 KB**; saved **90%** bandwidth |
-| **4. Local ZIP Reverse Truncate (`100 MB`)** | 94 ms | 0 B | 200.00 MB | **110.00 MB** | **45.0%** | `REVERSE_TRUNCATE`; `100.00 MB` freed; source deleted |
-| **5. Local `TAR.GZ` Hole-Punch (`80 MB`)** | 123 ms | 0 B | 160.02 MB | **84.56 MB** | **47.2%** | Windows `FSCTL_SET_ZERO_DATA` freed `80.02 MB` physical NTFS clusters mid-stream |
-| **6. Split `.zip.001`–`.005` Cleanup (`50 MB`)** | 48 ms | 0 B | 100.00 MB | **67.50 MB** | **32.5%** | Volumes deleted progressively; `AllPartsDeleted=true` |
+| **1. 100 Mbps Throttled Stream (`80 MB` ZIP)** | 7,047 ms | 80.00 MB | 160.00 MB | **80.00 MB** | **50.0%** | **95.2 Mbps** sustained; `0 B` archive stored; `CRC32` verified |
+| **2. Dropout & Chunk Resume (`48 MB` ZIP)** | 868 ms | 32.00 MB (Run 2) | 96.00 MB | **48.00 MB** | **50.0%** | `.unbox-part` persisted; resumed skipping finished 16 MB chunk; `CRC32` verified |
+| **3. Selective Remote (`10%` of `100 MB` ZIP)** | 88 ms | 10.00 MB | 200.00 MB | **10.00 MB** | **95.0%** | Preview read only **1.13 KB**; saved **90%** bandwidth |
+| **4. Local ZIP Reverse Truncate (`100 MB`)** | 898 ms | 0 B | 200.00 MB | **110.00 MB** | **45.0%** | `REVERSE_TRUNCATE`; `100.00 MB` freed; source deleted |
+| **5. Local `TAR.GZ` Hole-Punch (`80 MB`)** | 574 ms | 0 B | 160.02 MB | **84.56 MB** | **47.2%** | Windows `FSCTL_SET_ZERO_DATA` freed `80.02 MB` physical NTFS clusters mid-stream |
+| **6. Split `.zip.001`–`.005` Cleanup (`50 MB`)** | 397 ms | 0 B | 100.00 MB | **70.00 MB** | **30.0%** | Volumes deleted progressively; `AllPartsDeleted=true` |
 
-The numbers were measured before the v0.1.0 reliability changes (which add fsync and stricter checks) and will be re-measured.
+The "traditional" figures are calculated as archive plus output, not measured. The chart above and the files in [`docs/benchmarks`](docs/benchmarks) come from an earlier run on a Windows 11 PC, before v0.1.0. There, scenario 6 peaked at 67.50 MB.
 
 > **Real-world 208.62 GB archive check:** `unbox.exe list` indexed a live 154-entry, **208.62 GB** remote `.zip` URL in **~3 seconds** while downloading only **102.90 KB**.
 
@@ -57,7 +57,7 @@ The numbers were measured before the v0.1.0 reliability changes (which add fsync
 | **`.zip` / Zip64** | ✅ (`Range` + sequential fallback) | ✅ | ✅ | Reverse tail-truncation + mid-entry sparse punch |
 | **`.tar`, `.tar.gz`, `.tgz`** | ✅ (Zero-`Range` stream) | First 2 MB header peek | ✅ | Forward NTFS / Linux sparse hole-punching |
 | **`.tar.zst`, `.tar.xz`, `.tar.bz2`** | ✅ (Zero-`Range` stream) | First 2 MB header peek | ✅ | Forward NTFS / Linux sparse hole-punching |
-| **`.7z`** | ✅ (HTTP `Range` seekable) | ✅ | ✅ | Forward NTFS / Linux sparse hole-punching |
+| **`.7z`** | ✅ (HTTP `Range` seekable) | ✅ | ✅ | Forward NTFS / Linux sparse hole-punching. Archives using BCJ2 (the 7-Zip default for Windows programs) or PPMd are not supported and are left untouched |
 | **`.rar` (RAR4 & RAR5)** | ✅ (RAR4 stream) | Local RAR4 | ✅ | RAR4: extracted in full, verified, then deleted. RAR5: installed `7z`/`unrar`, archive kept |
 | **Split (`.zip.001`, `.7z.001`, `.partN.rar`, `.r00` sets)** | — | ✅ | ✅ | `.zip.001` / `.7z.001`: progressive volume deletion as cursor passes. RAR volumes: deleted only at the end. Split TAR is refused unless `--keep-archive` |
 
