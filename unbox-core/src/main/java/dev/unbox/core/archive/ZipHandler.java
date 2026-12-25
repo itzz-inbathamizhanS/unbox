@@ -31,6 +31,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,6 +50,9 @@ import java.util.zip.ZipEntry;
  * and sequential non-Range fallback) and local in-place reverse-truncation + sparse hole punching.
  */
 final class ZipHandler {
+    /** Compressed bytes kept intact behind the read position during mid-entry punching. */
+    static final long MID_ENTRY_SAFETY_BYTES = 2L * 1024L * 1024L;
+
     private ZipHandler() {
     }
 
@@ -123,7 +127,8 @@ final class ZipHandler {
                 if (!ExtractionSupport.isSelected(e.getName(), options.selectedEntries())) {
                     continue;
                 }
-                if (journal != null && journal.completedEntries.contains(e.getName())) {
+                if (journal != null && ExtractionSupport.alreadyExtracted(journal.completedEntries, e.getName(),
+                        UnboxUtils.safeResolve(options.outputDir(), e.getName()), e.isDirectory(), e.getSize())) {
                     continue;
                 }
                 plans.add(new RemoteZipEntryPlan(
@@ -497,9 +502,35 @@ final class ZipHandler {
             extractRemoteSequentialEncrypted(rawStream, archiveSize, password, options, reporter, control, journalPath, journal);
             return;
         }
+        Set<String> resumed = ExtractionSupport.completedBefore(journal);
+        ExtractionSupport.StagedFile pending = null;
+        ZipArchiveEntry pendingEntry = null;
         try (ZipArchiveInputStream zin = new ZipArchiveInputStream(rawStream)) {
-            ZipArchiveEntry entry;
-            while ((entry = zin.getNextEntry()) != null) {
+            while (true) {
+                ZipArchiveEntry entry = null;
+                IOException nextFailure = null;
+                try {
+                    // For streamed ZIPs the CRC and size follow the data: moving on is what reads them
+                    entry = zin.getNextEntry();
+                } catch (IOException e) {
+                    nextFailure = e;
+                }
+                if (pending != null) {
+                    if (pendingEntry.getCrc() >= 0 && pendingEntry.getSize() >= 0) {
+                        pending.verifyAndPromote(pendingEntry.getCrc(), pendingEntry.getSize());
+                        long saved = archiveSize > 0 ? archiveSize : reporter.getBytesExtracted();
+                        recordRemoteEntryCompleted(saved, pendingEntry.getName(), reporter, journalPath, journal);
+                        pending = null;
+                    } else if (nextFailure == null) {
+                        throw new IOException("No CRC32 found for '" + pendingEntry.getName() + "'; cannot verify it");
+                    }
+                }
+                if (nextFailure != null) {
+                    throw nextFailure;
+                }
+                if (entry == null) {
+                    break;
+                }
                 if (control != null) {
                     control.checkpoint();
                 }
@@ -507,21 +538,26 @@ final class ZipHandler {
                 if (!ExtractionSupport.isSelected(name, options.selectedEntries())) {
                     continue;
                 }
-                if (journal != null && journal.completedEntries.contains(name)) {
+                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
+                if (ExtractionSupport.alreadyExtracted(resumed, name, target, entry.isDirectory(), entry.getSize())) {
                     continue;
                 }
                 if (!entry.isDirectory() && entry.getGeneralPurposeBit().usesEncryption()) {
                     throw new IOException("Password required for encrypted entry '" + name + "' — enter Password and retry.");
                 }
-                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
                 if (entry.isDirectory()) {
                     Files.createDirectories(target);
+                    long saved = archiveSize > 0 ? archiveSize : reporter.getBytesExtracted();
+                    recordRemoteEntryCompleted(saved, name, reporter, journalPath, journal);
                 } else {
                     reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
-                    ExtractionSupport.copyStreamVerified(zin, target, entry.getCrc(), control, null, reporter, name);
+                    pendingEntry = entry;
+                    pending = ExtractionSupport.stage(zin::transferTo, target, control, null, reporter, name);
                 }
-                long saved = archiveSize > 0 ? archiveSize : reporter.getBytesExtracted();
-                recordRemoteEntryCompleted(saved, name, reporter, journalPath, journal);
+            }
+        } finally {
+            if (pending != null) {
+                pending.close();
             }
         }
     }
@@ -538,6 +574,7 @@ final class ZipHandler {
     ) throws IOException {
         try (net.lingala.zip4j.io.inputstream.ZipInputStream zin = new net.lingala.zip4j.io.inputstream.ZipInputStream(
                 new BufferedInputStream(rawStream, 256 * 1024), password.toCharArray())) {
+            Set<String> resumed = ExtractionSupport.completedBefore(journal);
             net.lingala.zip4j.model.LocalFileHeader lfh;
             while ((lfh = zin.getNextEntry()) != null) {
                 if (control != null) {
@@ -547,10 +584,12 @@ final class ZipHandler {
                 if (!ExtractionSupport.isSelected(name, options.selectedEntries())) {
                     continue;
                 }
-                if (journal != null && journal.completedEntries.contains(name)) {
+                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
+                // Streamed entries may not carry their size up front
+                long size = lfh.isDataDescriptorExists() ? -1L : lfh.getUncompressedSize();
+                if (ExtractionSupport.alreadyExtracted(resumed, name, target, lfh.isDirectory(), size)) {
                     continue;
                 }
-                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
                 if (lfh.isDirectory()) {
                     Files.createDirectories(target);
                 } else {
@@ -601,44 +640,57 @@ final class ZipHandler {
                 journal.totalBytesExpected = totalExpected;
             }
 
+            boolean sparseCapable = NtfsSparseSupport.isSparseSupported(zipPath);
+            Set<String> handled = new HashSet<>();
             for (ZipArchiveEntry entry : targets) {
                 if (control != null) {
                     control.checkpoint();
                 }
                 String name = entry.getName();
-                if (journal != null && journal.completedEntries.contains(name)) {
+                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
+                // Entries run tail to front, so an older duplicate must not replace the newer one just written
+                if (!handled.add(name)) {
+                    continue;
+                }
+                if (journal != null && ExtractionSupport.alreadyExtracted(journal.completedEntries, name, target,
+                        entry.isDirectory(), entry.getSize())) {
                     continue;
                 }
 
-                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
                 if (entry.isDirectory()) {
-                    Files.createDirectories(target);
+                    ExtractionSupport.createDirectories(target, reporter.isDurableOutputs());
                 } else {
                     if (entry.getGeneralPurposeBit().usesEncryption()) {
                         throw new IOException("Encrypted ZIP detected — provide --password to extract.");
                     }
                     reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
-                    long entryDataStart = Math.max(0L, entry.getDataOffset());
-                    long entryCompressed = Math.max(0L, entry.getCompressedSize());
-                    final long[] punchedEnd = {entryDataStart};
+                    long dataStart = entry.getDataOffset();
+                    long compressed = Math.max(0L, entry.getCompressedSize());
+                    // Mid-entry punching frees a huge entry's own data while it is still being extracted
+                    boolean punch = sparseCapable && !options.keepArchive() && dataStart > 0
+                            && compressed >= options.holePunchChunkBytes();
+                    channel.trackReads(dataStart, dataStart + compressed);
+                    final long[] punchedEnd = {dataStart};
 
-                    try (InputStream in = zipFile.getInputStream(entry)) {
+                    try (InputStream in = zipFile.getInputStream(entry);
+                         Closeable reg = control != null ? control.registerStream(in) : () -> {}) {
                         ExtractionSupport.copyStreamVerified(
                                 in,
                                 target,
                                 entry.getCrc(),
+                                entry.getSize(),
                                 control,
                                 written -> {
-                                    // Mid-file NTFS sparse hole punch for huge single entries when low on free space
-                                    if (!options.keepArchive() && entryCompressed >= options.holePunchChunkBytes() && entry.getSize() > 0) {
-                                        double ratio = Math.min(1.0, (double) written / entry.getSize());
-                                        long approxArchiveCursor = entryDataStart + (long) (entryCompressed * ratio) - (2L * 1024L * 1024L);
-                                        if (approxArchiveCursor - punchedEnd[0] >= options.holePunchChunkBytes()) {
-                                            long delta = channel.punchHole(punchedEnd[0], approxArchiveCursor);
-                                            if (delta > 0) {
-                                                punchedEnd[0] = NtfsSparseSupport.alignDown(approxArchiveCursor);
-                                                reporter.setArchiveBytesFreedOrSkipped(channel.getBytesFreed());
-                                            }
+                                    // Only what the decompressor has really read may go, never a guess from the
+                                    // output position: compression is not uniform across a file
+                                    long safeEnd = channel.readHighWater() - MID_ENTRY_SAFETY_BYTES;
+                                    if (punch && safeEnd - punchedEnd[0] >= options.holePunchChunkBytes()
+                                            && NtfsSparseSupport.alignDown(safeEnd) > NtfsSparseSupport.alignUp(punchedEnd[0])) {
+                                        reporter.beforeSourceFree();
+                                        if (channel.punchHole(punchedEnd[0], safeEnd) > 0) {
+                                            punchedEnd[0] = NtfsSparseSupport.alignDown(safeEnd);
+                                            reporter.setArchiveBytesFreedOrSkipped(channel.getBytesFreed());
+                                            reporter.emitNow(name, "Freeing space inside " + name);
                                         }
                                     }
                                 },
@@ -652,6 +704,7 @@ final class ZipHandler {
                     reporter.setPhase(ProgressSnapshot.Phase.SHRINKING);
                     long cutOffset = entry.getLocalHeaderOffset();
                     if (cutOffset >= 0) {
+                        reporter.beforeSourceFree();
                         channel.truncateTail(cutOffset);
                         if (journal != null) {
                             journal.tailTruncatedTo = cutOffset;
@@ -690,6 +743,7 @@ final class ZipHandler {
             // Entries are processed tail-to-front, so once one is verified the file can be cut off at its header.
             boolean shrink = !options.keepArchive() && options.selectedEntries() == null;
             long freed = 0L;
+            Set<String> handled = new HashSet<>();
 
             for (FileHeader fh : headers) {
                 if (control != null) {
@@ -699,12 +753,16 @@ final class ZipHandler {
                 if (!ExtractionSupport.isSelected(name, options.selectedEntries())) {
                     continue;
                 }
-                if (journal != null && journal.completedEntries.contains(name)) {
+                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
+                if (!handled.add(name)) {
+                    continue; // an older duplicate of an entry already written
+                }
+                if (journal != null && ExtractionSupport.alreadyExtracted(journal.completedEntries, name, target,
+                        fh.isDirectory(), fh.getUncompressedSize())) {
                     continue;
                 }
-                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
                 if (fh.isDirectory()) {
-                    Files.createDirectories(target);
+                    ExtractionSupport.createDirectories(target, reporter.isDurableOutputs());
                 } else {
                     // ZipCrypto and unencrypted entries carry a CRC32 in the central directory. WinZip-AES entries do
                     // not (AE-2), but zip4j authenticates them with the HMAC and throws on mismatch.
@@ -712,11 +770,12 @@ final class ZipHandler {
                             || fh.getEncryptionMethod() == net.lingala.zip4j.model.enums.EncryptionMethod.ZIP_STANDARD;
                     try (InputStream in = z4j.getInputStream(fh)) {
                         ExtractionSupport.copyStreamVerified(in, target, crcApplies ? fh.getCrc() : -1L,
-                                control, null, reporter, name);
+                                fh.getUncompressedSize(), control, null, reporter, name);
                     }
                 }
                 if (shrink && fh.getOffsetLocalHeader() >= 0) {
                     reporter.setPhase(ProgressSnapshot.Phase.SHRINKING);
+                    reporter.beforeSourceFree();
                     try (FileChannel cut = FileChannel.open(zipPath, StandardOpenOption.WRITE)) {
                         long before = cut.size();
                         if (fh.getOffsetLocalHeader() < before) {

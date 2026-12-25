@@ -28,6 +28,12 @@ public record UnboxOptions(
                 confirmShrinkInPlace, keepArchive, holePunchChunkBytes, resume);
     }
 
+    /** Copy of these options that leaves the source archive untouched. */
+    public UnboxOptions withKeepArchive() {
+        return new UnboxOptions(outputDir, password, selectedEntries, threads, headers,
+                confirmShrinkInPlace, true, holePunchChunkBytes, resume);
+    }
+
     public static Builder builder(Path outputDir) {
         return new Builder(outputDir);
     }

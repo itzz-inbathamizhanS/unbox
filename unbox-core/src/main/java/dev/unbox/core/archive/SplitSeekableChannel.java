@@ -57,6 +57,19 @@ public class SplitSeekableChannel implements SeekableByteChannel {
         return bytesFreed.get();
     }
 
+    /** Whether {@link #markSequentialCursorAndCleanup} would delete a part at this offset. */
+    public synchronized boolean wouldDelete(long safePassedOffset) {
+        if (!deleteCompletedParts) {
+            return false;
+        }
+        for (int i = 0; i < parts.size(); i++) {
+            if (!deleted[i] && safePassedOffset >= partStarts[i] + partSizes[i] + (2L * 1024L * 1024L)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public synchronized void markSequentialCursorAndCleanup(long safePassedOffset) {
         if (!deleteCompletedParts) {
             return;

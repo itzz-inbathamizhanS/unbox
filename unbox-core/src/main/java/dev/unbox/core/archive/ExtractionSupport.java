@@ -6,14 +6,20 @@ import dev.unbox.core.model.JobControl;
 import dev.unbox.core.model.ProgressSnapshot;
 import dev.unbox.core.model.UnboxOptions;
 
+import java.io.Closeable;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -61,6 +67,12 @@ final class ExtractionSupport {
         void onChunk(long totalEntryBytesRead) throws IOException;
     }
 
+    /** Produces the bytes of one entry, for decoders that push (junrar) rather than expose a stream. */
+    @FunctionalInterface
+    interface ContentWriter {
+        void writeTo(OutputStream out) throws IOException;
+    }
+
     static long copyStream(
             InputStream in,
             Path target,
@@ -72,10 +84,6 @@ final class ExtractionSupport {
         return copyStreamVerified(in, target, -1L, control, chunkCallback, reporter, entryName);
     }
 
-    /**
-     * Streams entry bytes into a temporary .unbox-part file, verifies CRC32 if provided (>= 0),
-     * and atomically promotes to target only after verification succeeds.
-     */
     static long copyStreamVerified(
             InputStream in,
             Path target,
@@ -85,60 +93,242 @@ final class ExtractionSupport {
             ProgressReporter reporter,
             String entryName
     ) throws IOException {
-        if (target.getParent() != null) {
-            Files.createDirectories(target.getParent());
+        return copyStreamVerified(in, target, expectedCrc32, -1L, control, chunkCallback, reporter, entryName);
+    }
+
+    /**
+     * Streams entry bytes into a temporary .unbox-part file, verifies CRC32 and size if provided (>= 0),
+     * and atomically promotes to target only after verification succeeds.
+     */
+    static long copyStreamVerified(
+            InputStream in,
+            Path target,
+            long expectedCrc32,
+            long expectedSize,
+            JobControl control,
+            ByteProgressCallback chunkCallback,
+            ProgressReporter reporter,
+            String entryName
+    ) throws IOException {
+        return writeVerified(out -> pump(in, out), target, expectedCrc32, expectedSize,
+                control, chunkCallback, reporter, entryName);
+    }
+
+    static long writeVerified(
+            ContentWriter writer,
+            Path target,
+            long expectedCrc32,
+            long expectedSize,
+            JobControl control,
+            ByteProgressCallback chunkCallback,
+            ProgressReporter reporter,
+            String entryName
+    ) throws IOException {
+        try (StagedFile staged = stage(writer, target, control, chunkCallback, reporter, entryName)) {
+            staged.verifyAndPromote(expectedCrc32, expectedSize);
+            return staged.size();
         }
-        Path part = target.resolveSibling(target.getFileName() + ".unbox-part");
+    }
+
+    private static void pump(InputStream in, OutputStream out) throws IOException {
         byte[] buffer = new byte[BUFFER_SIZE];
-        long entryBytes = 0;
-        CRC32 crc = expectedCrc32 >= 0 ? new CRC32() : null;
-        boolean completed = false;
+        int n;
+        while ((n = in.read(buffer)) != -1) {
+            out.write(buffer, 0, n);
+        }
+    }
+
+    /**
+     * Writes an entry to its .unbox-part file without promoting it. Closing the result without a successful
+     * {@link StagedFile#verifyAndPromote} discards the part file, unless source data was freed while it was being
+     * written, in which case it is the only copy of those bytes and is kept.
+     */
+    static StagedFile stage(
+            ContentWriter writer,
+            Path target,
+            JobControl control,
+            ByteProgressCallback chunkCallback,
+            ProgressReporter reporter,
+            String entryName
+    ) throws IOException {
         // When the source archive is being shrunk, the extracted bytes must be on stable storage before any of the
         // source is truncated/punched, otherwise a power loss can destroy both copies.
         boolean durable = reporter != null && reporter.isDurableOutputs();
-        try {
-            try (FileOutputStream out = new FileOutputStream(part.toFile())) {
-                int n;
-                while ((n = in.read(buffer)) != -1) {
+        if (reporter != null) {
+            reporter.refuseToOverwriteSource(target);
+        }
+        if (target.getParent() != null) {
+            createDirectories(target.getParent(), durable);
+        }
+        Path part = target.resolveSibling(target.getFileName() + ".unbox-part");
+        if (Files.isSymbolicLink(part)) {
+            Files.delete(part);
+        } else if (durable && Files.isRegularFile(part) && Files.size(part) > 0) {
+            // Left over from an interrupted shrink: it may hold data that no longer exists anywhere else
+            preservePartial(part, target);
+        }
+        StagedFile staged = new StagedFile(part, target, entryName, reporter, durable);
+        boolean written = false;
+        try (FileOutputStream file = new FileOutputStream(part.toFile())) {
+            if (reporter != null) {
+                reporter.openOutput(file, target.getParent());
+            }
+            OutputStream counting = new OutputStream() {
+                @Override
+                public void write(int b) throws IOException {
+                    write(new byte[]{(byte) b}, 0, 1);
+                }
+
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
                     if (control != null) {
                         control.checkpoint();
                     }
-                    out.write(buffer, 0, n);
-                    if (crc != null) {
-                        crc.update(buffer, 0, n);
-                    }
-                    entryBytes += n;
+                    file.write(b, off, len);
+                    staged.crc.update(b, off, len);
+                    staged.bytes += len;
                     if (chunkCallback != null) {
-                        chunkCallback.onChunk(entryBytes);
+                        chunkCallback.onChunk(staged.bytes);
                     }
                     if (reporter != null) {
-                        reporter.addBytes(n, entryName);
+                        reporter.addBytes(len, entryName);
                     }
                 }
-                out.flush();
-                if (durable) {
-                    out.getFD().sync();
-                }
+            };
+            writer.writeTo(counting);
+            file.flush();
+            if (durable) {
+                file.getFD().sync();
             }
-            if (crc != null && (crc.getValue() & 0xFFFFFFFFL) != (expectedCrc32 & 0xFFFFFFFFL)) {
-                throw new IOException(String.format(
-                        "CRC32 integrity check failed for '%s': expected %08x, got %08x",
-                        entryName, expectedCrc32 & 0xFFFFFFFFL, crc.getValue() & 0xFFFFFFFFL));
+            written = true;
+            return staged;
+        } catch (IOException e) {
+            Path kept = staged.discard();
+            written = true;
+            if (kept != null) {
+                throw new IOException(e.getMessage() + " (part of the archive had already been freed, so the incomplete "
+                        + "output was kept at " + kept + ")", e);
+            }
+            throw e;
+        } finally {
+            if (!written) {
+                staged.discard();
+            }
+            if (reporter != null) {
+                reporter.closeOutput();
+            }
+        }
+    }
+
+    static final class StagedFile implements Closeable {
+        private final Path part;
+        private final Path target;
+        private final String entryName;
+        private final ProgressReporter reporter;
+        private final boolean durable;
+        private final CRC32 crc = new CRC32();
+        private long bytes;
+        private boolean exposed;
+        private boolean done;
+
+        private StagedFile(Path part, Path target, String entryName, ProgressReporter reporter, boolean durable) {
+            this.part = part;
+            this.target = target;
+            this.entryName = entryName;
+            this.reporter = reporter;
+            this.durable = durable;
+        }
+
+        long size() {
+            return bytes;
+        }
+
+        void verifyAndPromote(long expectedCrc32, long expectedSize) throws IOException {
+            String problem = null;
+            if (expectedCrc32 >= 0 && (crc.getValue() & 0xFFFFFFFFL) != (expectedCrc32 & 0xFFFFFFFFL)) {
+                problem = String.format("CRC32 integrity check failed for '%s': expected %08x, got %08x",
+                        entryName, expectedCrc32 & 0xFFFFFFFFL, crc.getValue() & 0xFFFFFFFFL);
+            } else if (expectedSize >= 0 && bytes != expectedSize) {
+                problem = "Size check failed for '" + entryName + "': expected " + expectedSize + " bytes, got " + bytes;
+            }
+            if (problem != null) {
+                Path kept = discard();
+                throw new IOException(kept == null ? problem : problem
+                        + " (part of the archive had already been freed, so the unverified output was kept at " + kept + ")");
             }
             Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
-            completed = true;
+            done = true;
             if (durable) {
                 syncDirectoryQuietly(target.getParent());
             }
-            return entryBytes;
-        } finally {
-            if (!completed) {
-                try {
-                    Files.deleteIfExists(part);
-                } catch (IOException ignored) {
+        }
+
+        /** Returns where the partial output was preserved, or null if it was simply deleted. */
+        private Path discard() {
+            if (done) {
+                return null;
+            }
+            done = true;
+            exposed |= reporter != null && reporter.isOutputExposed();
+            try {
+                if (exposed && Files.exists(part)) {
+                    return preservePartial(part, target);
                 }
+                Files.deleteIfExists(part);
+            } catch (IOException ignored) {
+                return exposed ? part : null;
+            }
+            return null;
+        }
+
+        /** Must be called while the reporter still knows whether source data was freed during this entry. */
+        @Override
+        public void close() {
+            discard();
+        }
+    }
+
+    private static Path preservePartial(Path part, Path target) throws IOException {
+        Path kept = target.resolveSibling(target.getFileName() + ".unbox-partial");
+        for (int i = 1; Files.exists(kept, LinkOption.NOFOLLOW_LINKS); i++) {
+            kept = target.resolveSibling(target.getFileName() + ".unbox-partial." + i);
+        }
+        Files.move(part, kept);
+        return kept;
+    }
+
+    /** createDirectories that, while shrinking, also makes the new directory entries durable. */
+    static void createDirectories(Path dir, boolean durable) throws IOException {
+        Path existing = dir;
+        while (durable && existing != null && !Files.exists(existing)) {
+            existing = existing.getParent();
+        }
+        Files.createDirectories(dir);
+        if (durable) {
+            for (Path p = dir; p != null && existing != null && !p.equals(existing); p = p.getParent()) {
+                syncDirectoryQuietly(p.getParent());
             }
         }
+    }
+
+    /** True if a resumed job may skip this entry: finished earlier and the file is still there with the right size. */
+    static boolean alreadyExtracted(Set<String> completed, String name, Path target, boolean directory, long size) {
+        if (!completed.contains(name)) {
+            return false;
+        }
+        if (directory) {
+            return Files.isDirectory(target);
+        }
+        try {
+            return Files.isRegularFile(target) && (size < 0 || Files.size(target) == size);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** Names finished by earlier runs. A snapshot, so that a name appearing twice in one run is written both times. */
+    static Set<String> completedBefore(UnboxJournal journal) {
+        return journal == null ? Set.of() : new HashSet<>(journal.completedEntries);
     }
 
     /** Best-effort directory fsync so the rename above survives a crash (not possible on every OS; failures are ignored). */
@@ -161,7 +351,7 @@ final class ExtractionSupport {
             journal.completedEntries.add(entryName);
             journal.completedChunks.remove(entryName);
             journal.archiveBytesFreed = bytesFreed;
-            JournalStore.saveAtomic(journalPath, journal);
+            JournalStore.recordEntry(journalPath, journal, entryName);
         }
     }
 
@@ -174,7 +364,7 @@ final class ExtractionSupport {
                     .computeIfAbsent(entryName, k -> new java.util.LinkedHashSet<>())
                     .add(chunkIndex);
             journal.bytesExtracted = bytesExtracted;
-            JournalStore.saveAtomic(journalPath, journal);
+            JournalStore.recordChunk(journalPath, journal, entryName, chunkIndex);
         }
     }
 
@@ -192,6 +382,15 @@ final class ExtractionSupport {
         private volatile long windowStartBytes = 0;
         private volatile long lastSpeedBps = 0;
         private volatile boolean durableOutputs;
+        // The fields below are only used by local (single-threaded) extraction
+        private final List<String> warnings = new ArrayList<>();
+        private boolean sourceMustBeKept;
+        private List<Path> sources = List.of();
+        private Path journalPath;
+        private UnboxJournal journal;
+        private FileOutputStream currentOutput;
+        private Path currentOutputDir;
+        private boolean outputExposed;
 
         ProgressReporter(ProgressSnapshot.Listener listener, long totalBytesExpected, int totalEntries) {
             this.listener = listener == null ? ProgressSnapshot.Listener.noop() : listener;
@@ -206,6 +405,81 @@ final class ExtractionSupport {
 
         boolean isDurableOutputs() {
             return durableOutputs;
+        }
+
+        void bindSource(List<Path> sourceVolumes, Path journalPath, UnboxJournal journal) {
+            this.sources = sourceVolumes;
+            this.journalPath = journalPath;
+            this.journal = journal;
+        }
+
+        void refuseToOverwriteSource(Path target) throws IOException {
+            if (!Files.exists(target)) {
+                return;
+            }
+            for (Path source : sources) {
+                if (Files.exists(source) && Files.isSameFile(source, target)) {
+                    throw new IOException("An archive entry would overwrite the source archive itself (" + target
+                            + "); choose a different output folder.");
+                }
+            }
+        }
+
+        private synchronized void openOutput(FileOutputStream out, Path dir) {
+            currentOutput = out;
+            currentOutputDir = dir;
+            outputExposed = false;
+        }
+
+        private synchronized void closeOutput() {
+            currentOutput = null;
+        }
+
+        private synchronized boolean isOutputExposed() {
+            return outputExposed;
+        }
+
+        /**
+         * Must be called before any source byte is punched, truncated or deleted. Makes the output written so far
+         * durable and records that the source is no longer intact, so the job is never resumed wrongly.
+         */
+        void beforeSourceFree() throws IOException {
+            synchronized (this) {
+                if (currentOutput != null) {
+                    currentOutput.flush();
+                    currentOutput.getFD().sync();
+                    syncDirectoryQuietly(currentOutputDir);
+                    outputExposed = true;
+                }
+            }
+            if (journal != null && journalPath != null) {
+                synchronized (journal) {
+                    if (!journal.sourceConsumed || journal.unsavedLinks) {
+                        journal.sourceConsumed = true;
+                        journal.unsavedLinks = false;
+                        JournalStore.saveAtomic(journalPath, journal);
+                    }
+                }
+            }
+        }
+
+        void warn(String entry, String message) {
+            warnings.add(message);
+            emit(entry, bytesExtracted.get(), message);
+        }
+
+        /** Something in the archive could not be reproduced on disk, so the source must not be deleted. */
+        void keepSource(String entry, String message) {
+            sourceMustBeKept = true;
+            warn(entry, message);
+        }
+
+        boolean sourceMustBeKept() {
+            return sourceMustBeKept;
+        }
+
+        List<String> warnings() {
+            return List.copyOf(warnings);
         }
 
         void setPhase(ProgressSnapshot.Phase phase) {

@@ -17,6 +17,8 @@ public class InPlaceShrinkChannel implements SeekableByteChannel {
     private final FileChannel delegate;
     private final boolean readOnly;
     private final AtomicLong bytesFreed = new AtomicLong();
+    private long trackEnd = -1;
+    private long highWater = -1;
 
     public InPlaceShrinkChannel(Path path, boolean readOnly) throws IOException {
         this.path = path;
@@ -57,9 +59,27 @@ public class InPlaceShrinkChannel implements SeekableByteChannel {
         return 0L;
     }
 
+    /**
+     * Starts measuring how far reads have actually progressed, without gaps, through [start, end).
+     */
+    public synchronized void trackReads(long start, long end) {
+        this.highWater = start;
+        this.trackEnd = end;
+    }
+
+    /** End of the contiguous region read since {@link #trackReads}; every byte below it has left the file. */
+    public synchronized long readHighWater() {
+        return highWater;
+    }
+
     @Override
-    public int read(ByteBuffer dst) throws IOException {
-        return delegate.read(dst);
+    public synchronized int read(ByteBuffer dst) throws IOException {
+        long from = delegate.position();
+        int n = delegate.read(dst);
+        if (n > 0 && from <= highWater && from + n > highWater && highWater < trackEnd) {
+            highWater = Math.min(from + n, trackEnd);
+        }
+        return n;
     }
 
     @Override
