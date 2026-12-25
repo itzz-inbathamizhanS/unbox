@@ -13,6 +13,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * and NTFS sparse hole-punching (for linear/solid archives).
  */
 public class InPlaceShrinkChannel implements SeekableByteChannel {
+    /** Bytes kept intact behind the read position when a 7z archive is hole-punched between entries. */
+    public static final long READ_BEHIND_MARGIN_BYTES = 4L * 1024L * 1024L;
+
     private final Path path;
     private final FileChannel delegate;
     private final boolean readOnly;

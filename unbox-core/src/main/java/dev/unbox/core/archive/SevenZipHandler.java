@@ -79,6 +79,7 @@ final class SevenZipHandler {
 
             long lastPunchedPos = 32L; // Preserve 7z 32-byte start signature while scanning
             Set<String> resumed = ExtractionSupport.completedBefore(journal);
+            boolean dataReached = false;
             SevenZArchiveEntry entry;
             while ((entry = sevenZ.getNextEntry()) != null) {
                 if (control != null) {
@@ -103,9 +104,14 @@ final class SevenZipHandler {
                 }
 
                 long freed = 0L;
-                if (channel instanceof InPlaceShrinkChannel shrinkChannel && !options.keepArchive()) {
+                // Until a data stream has been read the position is still at the header at the end of the archive, so
+                // a leading directory or empty file must not free anything
+                dataReached |= entry.hasStream();
+                if (!dataReached) {
+                    // nothing behind the cursor is safe to free yet
+                } else if (channel instanceof InPlaceShrinkChannel shrinkChannel && !options.keepArchive()) {
                     long currentPos = shrinkChannel.position();
-                    long safeEnd = currentPos - (4L * 1024L * 1024L);
+                    long safeEnd = currentPos - InPlaceShrinkChannel.READ_BEHIND_MARGIN_BYTES;
                     if (safeEnd - lastPunchedPos >= options.holePunchChunkBytes()) {
                         reporter.beforeSourceFree();
                         long delta = shrinkChannel.punchHole(lastPunchedPos, safeEnd);

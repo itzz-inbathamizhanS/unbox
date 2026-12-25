@@ -223,9 +223,13 @@ public class UnboxEngine {
     }
 
     private static PreflightReport preflight(LocalArchive local, Path abs, UnboxOptions options) throws IOException {
+        List<Long> volumeSizes = new java.util.ArrayList<>();
+        for (Path volume : local.volumes()) {
+            volumeSizes.add(Files.size(volume));
+        }
         boolean noPassword = options.password() == null || options.password().isEmpty();
         return PreflightAnalyzer.analyzeLocal(abs, options.outputDir(), local.format(), local.totalSize(),
-                local.entries(), options.keepArchive(), noPassword, options.holePunchChunkBytes());
+                local.entries(), options.keepArchive(), noPassword, options.holePunchChunkBytes(), volumeSizes);
     }
 
     public List<ArchiveEntryInfo> listLocal(Path archivePath, String password) throws IOException {

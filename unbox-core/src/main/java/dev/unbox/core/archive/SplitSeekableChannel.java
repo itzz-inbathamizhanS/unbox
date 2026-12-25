@@ -17,6 +17,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * Optionally deletes completed leading parts once the extraction cursor passes safely beyond them.
  */
 public class SplitSeekableChannel implements SeekableByteChannel {
+    /** How far the cursor must be past the end of a part before the part is deleted. */
+    public static final long CLEANUP_MARGIN_BYTES = 2L * 1024L * 1024L;
+
     private final List<Path> parts;
     private final long[] partStarts;
     private final long[] partSizes;
@@ -63,7 +66,7 @@ public class SplitSeekableChannel implements SeekableByteChannel {
             return false;
         }
         for (int i = 0; i < parts.size(); i++) {
-            if (!deleted[i] && safePassedOffset >= partStarts[i] + partSizes[i] + (2L * 1024L * 1024L)) {
+            if (!deleted[i] && safePassedOffset >= partStarts[i] + partSizes[i] + CLEANUP_MARGIN_BYTES) {
                 return true;
             }
         }
@@ -79,7 +82,7 @@ public class SplitSeekableChannel implements SeekableByteChannel {
                 continue;
             }
             long partEnd = partStarts[i] + partSizes[i];
-            if (safePassedOffset >= partEnd + (2L * 1024L * 1024L)) {
+            if (safePassedOffset >= partEnd + CLEANUP_MARGIN_BYTES) {
                 try {
                     channels[i].close();
                     if (Files.deleteIfExists(parts.get(i))) {
