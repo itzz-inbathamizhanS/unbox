@@ -15,13 +15,13 @@ Unbox solves both halves of the storage wall for archives of **any size** (50 MB
 
 ## Screenshots
 
-### Desktop App — Light Mode (Streaming a 208 GB Link with Live `MB/s` + `Mbps`)
+### Desktop App: Unboxing a 208 GB Link, With a Space Plan Before It Starts
 ![Unbox Desktop Light Mode](docs/screenshots/desktop-light.png)
 
-### Desktop App — Dark Mode (In-Place Local Shrink with NTFS Hole-Punching)
+### Desktop App, Dark Mode: Clearing a Local Archive as It Unpacks
 ![Unbox Desktop Dark Mode](docs/screenshots/desktop-dark.png)
 
-### Remote File Preview & Selective Picker (Pick Only What You Need Before Downloading)
+### Choose Files: Pick Only What You Need Before Downloading
 ![Unbox Preview and Pick Dialog](docs/screenshots/preview-picker.png)
 
 ### Standalone CLI (`unbox.exe`)
@@ -129,11 +129,13 @@ unbox unpack D:\Downloads\pack.zip.001 -o D:\Out -y
 
 ### Option C: Desktop App Guide (`Unbox.exe`)
 
-1. **Paste a Link or Drag-and-Drop a File** anywhere onto the Unbox window (or click **Browse File...**).
-2. **Choose Output Folder** (`Choose Folder...`) — the **Free Space** badge updates live in the top right.
-3. *(Optional)* Enter **Password**, adjust **Threads (1–12)**, or click **HTTP Headers** to add auth tokens/cookies.
-4. Click **Check Space** to verify storage feasibility, or **Preview & Pick** to browse & select individual files inside the archive.
-5. Click **Unbox Now** (Eosine Pink) to start—use **Pause / Resume / Cancel**, **Open Folder** on completed jobs, **Clear Done**, or **Dark Mode / Light Mode** anytime.
+1. **Paste a link, or drop an archive** anywhere on the window. **Browse** works too.
+2. Set the folder under **Unpack into**.
+3. Read the **space plan**. It compares the extra room the usual way needs with what Unbox needs, against the free space on that drive. Local files are checked automatically. For a link, click **Check space**.
+4. For a local archive, choose **Clear as it unpacks** (frees space while unpacking, then deletes the archive) or **Keep**.
+5. *(Optional)* Open **More options** for a password, the number of connections (1–12), or HTTP headers such as auth tokens and cookies.
+6. Click **Unbox**, or **Choose files** to pick individual files. Choosing files always keeps a local archive.
+7. Follow progress under **Jobs**, where you can **Pause**, **Resume** or **Cancel**, and **Open folder** when a job is done. The sun or moon button switches between light and dark, and the app remembers your choice.
 
 ---
 
@@ -146,11 +148,11 @@ unbox unpack D:\Downloads\pack.zip.001 -o D:\Out -y
 * **Is shrinking an archive in place resumable?**  
   **No.** Once archive data has been freed the archive is no longer intact (a ZIP loses its central directory, a `.tar.gz` its stream header). If a shrink is interrupted (cancel, crash, power loss, disk full) the not-yet-extracted remainder may be unrecoverable; Unbox refuses to "resume" such a job and tells you why. If a shrink fails after archive data was freed while a file was being written, the partial output of that file is kept as `*.unbox-partial` instead of being deleted. Extracted files are fsynced before the matching source bytes are freed, but only use in-place shrinking on archives you can re-download, or pass `--keep-archive`. Selective extraction (`--only`) always keeps the archive.
 * **Can I shrink `.tar.gz` or `.7z` on a FAT32 or exFAT USB drive?**  
-  Windows sparse cluster deallocation (`FSCTL_SET_ZERO_DATA`) requires **NTFS** or **ReFS** (and on Linux requires `ext4`/`xfs`/`btrfs`/`f2fs`). `Check Space` automatically detects filesystem capability and warns you before touching your archive.
+  Windows sparse cluster deallocation (`FSCTL_SET_ZERO_DATA`) requires **NTFS** or **ReFS** (and on Linux requires `ext4`/`xfs`/`btrfs`/`f2fs`). The space check automatically detects filesystem capability and warns you before touching your archive.
 * **How do I see the full error?**  
   Add `--debug` to any command to print the stack trace of an error. Without it, Unbox prints a one-line message.
 * **Why does a 100 Mbps connection show ~11–12 MB/s?**  
-  `100 Mbps` (megabits/sec) equals **12.5 MB/s** (megabytes/sec) theoretical maximum. Unbox displays both units (`11.5 MB/s (92.0 Mbps)`) using a 3-second rolling window.
+  `100 Mbps` (megabits/sec) equals **12.5 MB/s** (megabytes/sec) theoretical maximum. The CLI shows both units (`11.5 MB/s (92.0 Mbps)`) and the desktop app shows MB/s, using a 3-second rolling window.
 
 ---
 

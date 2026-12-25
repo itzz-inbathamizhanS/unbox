@@ -19,7 +19,7 @@ public class UnboxDesktopApplication {
 
     public static void main(String[] args) {
         Thread.setDefaultUncaughtExceptionHandler((t, ex) -> ex.printStackTrace());
-        UnboxTheme.apply(false);
+        UnboxTheme.apply(UnboxTheme.savedDark());
 
         ConfigurableApplicationContext ctx = new SpringApplicationBuilder(UnboxDesktopApplication.class)
                 .headless(false)
