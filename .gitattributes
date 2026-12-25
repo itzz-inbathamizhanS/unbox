@@ -1,0 +1,7 @@
+# Shell scripts must keep LF endings even when checked out on Windows.
+*.sh text eol=lf
+mvnw text eol=lf
+mvnwDebug text eol=lf
+
+# Test fixtures are compared byte for byte.
+unbox-core/src/test/resources/rar/* -text
