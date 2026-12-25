@@ -9,6 +9,7 @@ import dev.unbox.core.model.JobControl;
 import dev.unbox.core.model.PreflightReport;
 import dev.unbox.core.model.ProgressSnapshot;
 import dev.unbox.core.model.UnboxOptions;
+import dev.unbox.core.model.UnboxResult;
 import dev.unbox.core.preflight.PreflightAnalyzer;
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile;
@@ -60,6 +61,128 @@ class PreflightPeakTest {
                     ProgressSnapshot.Listener.noop(), new JobControl());
             assertArrayEquals(data, Files.readAllBytes(target.resolve("folder/data.bin")));
         }
+    }
+
+    /** All files share one block, so what lies behind the read position may be needed again. */
+    @Test
+    void solidSevenZipIsNotFreedWhileItsBlockIsStillNeeded() throws Exception {
+        List<byte[]> files = List.of(random(7 * MB, 1), random(7 * MB, 2), random(7 * MB, 3));
+        for (boolean folder : new boolean[]{false, true}) {
+            for (boolean split : new boolean[]{false, true}) {
+                String name = "solid-" + folder + "-" + split;
+                Path archive = solidSevenZip(name + ".7z", folder, 0, files);
+                if (split) {
+                    archive = split(archive, 2 * MB);
+                }
+                Path target = tempDir.resolve(name);
+                assertTrue(shrink(archive, target).archiveDeleted());
+                for (int i = 0; i < files.size(); i++) {
+                    assertArrayEquals(files.get(i), Files.readAllBytes(target.resolve("f" + i)), name + " f" + i);
+                }
+            }
+        }
+    }
+
+    @Test
+    void archivesThatCannotBeFullyReadAreLeftUntouched() throws Exception {
+        Path sevenZip = solidSevenZip("method.7z", false, 0x7F, List.of(random(MB, 1)));
+        Path zip = tempDir.resolve("method.zip");
+        byte[] first = random(4 * MB, 2);
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(zip))) {
+            out.setMethod(ZipOutputStream.DEFLATED);
+            for (String name : new String[]{"a", "b"}) { // extracted from the tail, so "b" would be cut off first
+                out.putNextEntry(new ZipEntry(name));
+                out.write(first);
+                out.closeEntry();
+            }
+        }
+        byte[] bytes = Files.readAllBytes(zip);
+        int directory = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(bytes.length - 6);
+        bytes[8] = 98; // PPMd for "a", in its local header and in the central directory
+        bytes[directory + 10] = 98;
+        Files.write(zip, bytes);
+
+        for (Path archive : List.of(sevenZip, zip)) {
+            byte[] before = Files.readAllBytes(archive);
+            assertThrows(IOException.class, () -> shrink(archive, tempDir.resolve("unreadable")));
+            assertArrayEquals(before, Files.readAllBytes(archive), archive.toString());
+        }
+    }
+
+    private static UnboxResult shrink(Path archive, Path target) throws Exception {
+        return new UnboxEngine().extractLocalInPlace(archive,
+                UnboxOptions.builder(target).confirmShrinkInPlace(true).holePunchChunkBytes(MB).build(),
+                ProgressSnapshot.Listener.noop(), new JobControl());
+    }
+
+    /** A 7z archive with one block for all files (method 0 stores them), which SevenZOutputFile cannot write. */
+    private Path solidSevenZip(String name, boolean folder, int method, List<byte[]> files) throws IOException {
+        long total = files.stream().mapToLong(f -> f.length).sum();
+        int count = files.size();
+        var h = new java.io.ByteArrayOutputStream();
+        h.writeBytes(new byte[]{0x01, 0x04, 0x06});
+        number(h, 0);
+        number(h, 1);
+        h.write(0x09);
+        number(h, total);
+        h.writeBytes(new byte[]{0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x01, (byte) method, 0x0C});
+        number(h, total);
+        h.writeBytes(new byte[]{0x00, 0x08, 0x0D});
+        number(h, count);
+        h.write(0x09);
+        for (int i = 0; i < count - 1; i++) {
+            number(h, files.get(i).length);
+        }
+        h.writeBytes(new byte[]{0x0A, 0x01});
+        for (byte[] file : files) {
+            h.writeBytes(littleEndian(4, crc(file)));
+        }
+        h.writeBytes(new byte[]{0x00, 0x00, 0x05});
+        number(h, count + (folder ? 1 : 0));
+        if (folder) {
+            h.writeBytes(new byte[]{0x0E, 0x01, (byte) 0x80}); // the first entry has no data
+        }
+        var names = new java.io.ByteArrayOutputStream();
+        names.write(0);
+        for (int i = folder ? -1 : 0; i < count; i++) {
+            names.writeBytes(((i < 0 ? "folder" : "f" + i) + "\0").getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
+        }
+        h.write(0x11);
+        number(h, names.size());
+        h.writeBytes(names.toByteArray());
+        h.writeBytes(new byte[]{0x00, 0x00});
+
+        byte[] header = h.toByteArray();
+        var start = new java.io.ByteArrayOutputStream();
+        start.writeBytes(littleEndian(8, total));
+        start.writeBytes(littleEndian(8, header.length));
+        start.writeBytes(littleEndian(4, crc(header)));
+        Path archive = tempDir.resolve(name);
+        try (var out = Files.newOutputStream(archive)) {
+            out.write(new byte[]{'7', 'z', (byte) 0xBC, (byte) 0xAF, 0x27, 0x1C, 0, 4});
+            out.write(littleEndian(4, crc(start.toByteArray())));
+            out.write(start.toByteArray());
+            for (byte[] file : files) {
+                out.write(file);
+            }
+            out.write(header);
+        }
+        return archive;
+    }
+
+    private static void number(java.io.ByteArrayOutputStream out, long value) {
+        out.write(0xFF);
+        out.writeBytes(littleEndian(8, value));
+    }
+
+    private static byte[] littleEndian(int bytes, long value) {
+        return Arrays.copyOf(java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(value).array(), bytes);
+    }
+
+    private static long crc(byte[] data) {
+        var crc = new java.util.zip.CRC32();
+        crc.update(data);
+        return crc.getValue();
     }
 
     // ---- calculation ---------------------------------------------------------------------------------------------

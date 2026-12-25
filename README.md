@@ -57,7 +57,7 @@ The "traditional" figures are calculated as archive plus output, not measured. T
 | **`.zip` / Zip64** | ✅ (`Range` + sequential fallback) | ✅ | ✅ | Reverse tail-truncation + mid-entry sparse punch |
 | **`.tar`, `.tar.gz`, `.tgz`** | ✅ (Zero-`Range` stream) | First 2 MB header peek | ✅ | Forward NTFS / Linux sparse hole-punching |
 | **`.tar.zst`, `.tar.xz`, `.tar.bz2`** | ✅ (Zero-`Range` stream) | First 2 MB header peek | ✅ | Forward NTFS / Linux sparse hole-punching |
-| **`.7z`** | ✅ (HTTP `Range` seekable) | ✅ | ✅ | Forward NTFS / Linux sparse hole-punching |
+| **`.7z`** | ✅ (HTTP `Range` seekable) | ✅ | ✅ | Forward NTFS / Linux sparse hole-punching. Archives using BCJ2 (the 7-Zip default for Windows programs) or PPMd are not supported and are left untouched |
 | **`.rar` (RAR4 & RAR5)** | ✅ (RAR4 stream) | Local RAR4 | ✅ | RAR4: extracted in full, verified, then deleted. RAR5: installed `7z`/`unrar`, archive kept |
 | **Split (`.zip.001`, `.7z.001`, `.partN.rar`, `.r00` sets)** | — | ✅ | ✅ | `.zip.001` / `.7z.001`: progressive volume deletion as cursor passes. RAR volumes: deleted only at the end. Split TAR is refused unless `--keep-archive` |
 

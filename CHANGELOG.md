@@ -9,10 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Data loss with 7z archives.** Extracting a `.7z` or `.7z.001` archive in place could erase the archive
-  before its files were extracted, when it starts with a folder or an empty file and is larger than the
-  hole-punch chunk (64 MB) or its volumes. Most archives made from a folder do. Version 0.1.0 is affected:
+- **Data loss with 7z archives.** Extracting a `.7z` or `.7z.001` archive in place could erase parts of the
+  archive that were still needed. It happened with archives over about 70 MB (or larger than one volume) that
+  start with a folder or an empty file, or that hold several files in one solid block. Version 0.1.0 is affected:
   use `--keep-archive` there, or update.
+- An archive that cannot be fully extracted (an unsupported compression method, a file that needs a password, or
+  a file name this system cannot store) is now refused before anything is erased from it. For ZIP and 7z, the
+  extraction used to stop halfway, after part of the archive was gone.
 - The free-space check for split ZIP, 7z, split 7z and TAR archives now uses the highest space needed during
   the run. It could say that an archive fits when it did not. For some well-compressed 7z archives it now asks
   for more space than is used.
@@ -25,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clearing a local archive, or cancelling while it is being cleared, asks for confirmation first.
 - Finished jobs show warnings and say when the archive was kept.
 - The light or dark theme is remembered, and the font and app icons are bundled.
+
+### Known limitations
+
+- 7z archives that use the BCJ2 or PPMd method are not supported and are refused. 7-Zip uses BCJ2 by default for
+  Windows programs (`.exe`, `.dll`).
 
 ## [0.1.0] - 2026-12-25
 

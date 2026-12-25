@@ -291,6 +291,9 @@ public class UnboxEngine {
         reporter.bindSource(local.volumes(), journalPath, journal);
 
         try {
+            if (!options.keepArchive()) {
+                requireUsableNames(entries, options.outputDir());
+            }
             if (format == ArchiveFormat.ZIP) {
                 ZipHandler.extractLocalReverseTruncate(abs, options, reporter, control, journalPath, journal);
                 bytesFreed = journal.archiveBytesFreed;
@@ -317,6 +320,9 @@ public class UnboxEngine {
                     }
                     // Process front-to-back so completed leading .001/.002 parts can be safely deleted in order
                     splitEntries.sort(java.util.Comparator.comparingLong(org.apache.commons.compress.archivers.zip.ZipArchiveEntry::getLocalHeaderOffset));
+                    if (!options.keepArchive()) {
+                        ZipHandler.requireReadable(zipFile, splitEntries);
+                    }
                     var resumed = ExtractionSupport.completedBefore(journal);
                     for (int i = 0; i < splitEntries.size(); i++) {
                         if (control != null) control.checkpoint();
@@ -426,6 +432,18 @@ public class UnboxEngine {
             return format;
         }
         return ArchiveFormat.detectFromMagic(RarHandler.readHead(path));
+    }
+
+    /** A name this system cannot store must fail before anything is freed, not halfway through. */
+    private static void requireUsableNames(List<ArchiveEntryInfo> entries, Path outputDir) throws IOException {
+        for (ArchiveEntryInfo entry : entries) {
+            try {
+                UnboxUtils.safeResolve(outputDir, entry.name());
+            } catch (IOException | RuntimeException e) {
+                throw new IOException("'" + entry.name() + "' cannot be extracted (" + e.getMessage()
+                        + "). Nothing was erased from the archive.", e);
+            }
+        }
     }
 
     private static long sizeOf(List<Path> volumes) throws IOException {

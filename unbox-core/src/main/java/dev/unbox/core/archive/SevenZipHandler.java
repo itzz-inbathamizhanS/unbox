@@ -50,6 +50,42 @@ final class SevenZipHandler {
         return list;
     }
 
+    /**
+     * Opens every compressed block without reading its content, so that an unsupported method (BCJ2, for example)
+     * fails here and not after earlier blocks have been freed.
+     */
+    private static void requireDecodable(SeekableByteChannel channel, SevenZFile.Builder builder) throws IOException {
+        channel.position(0);
+        SevenZFile probe = builder.get(); // not closed: that would close the channel
+        try {
+            while (probe.getNextEntry() != null) {
+                // opening the entry is the check
+            }
+        } catch (IOException e) {
+            throw new IOException("This 7z archive cannot be fully extracted (" + e.getMessage()
+                    + "). Nothing was erased from it.", e);
+        }
+        channel.position(0);
+    }
+
+    /**
+     * The content of the entry getNextEntry() returned last. SevenZFile.getInputStream(entry) must not be used while
+     * the archive is being freed: it can go back to the start of a solid block for each file in it.
+     */
+    private static InputStream currentEntry(SevenZFile sevenZ) {
+        return new InputStream() {
+            @Override
+            public int read() throws IOException {
+                return sevenZ.read();
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                return sevenZ.read(b, off, len);
+            }
+        };
+    }
+
     static void extract(
             SeekableByteChannel channel,
             UnboxOptions options,
@@ -61,6 +97,10 @@ final class SevenZipHandler {
         SevenZFile.Builder builder = SevenZFile.builder().setSeekableByteChannel(channel);
         if (options.password() != null && !options.password().isEmpty()) {
             builder.setPassword(options.password().toCharArray());
+        }
+
+        if (!options.keepArchive()) {
+            requireDecodable(channel, builder);
         }
 
         try (SevenZFile sevenZ = builder.get()) {
@@ -97,10 +137,8 @@ final class SevenZipHandler {
                     ExtractionSupport.createDirectories(target, reporter.isDurableOutputs());
                 } else {
                     reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
-                    try (InputStream entryStream = sevenZ.getInputStream(entry)) {
-                        ExtractionSupport.copyStreamVerified(entryStream, target, -1L, entry.getSize(),
-                                control, null, reporter, name);
-                    }
+                    ExtractionSupport.copyStreamVerified(currentEntry(sevenZ), target, -1L, entry.getSize(),
+                            control, null, reporter, name);
                 }
 
                 long freed = 0L;
