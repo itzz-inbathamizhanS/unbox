@@ -20,6 +20,7 @@ import java.util.regex.Pattern;
  */
 public class HttpRangeClient {
     private static final Pattern CONTENT_RANGE_TOTAL = Pattern.compile("bytes\\s+\\d+-\\d+/(\\d+|\\*)");
+    private static final Pattern CONTENT_RANGE = Pattern.compile("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)");
     private static final Pattern DISPOSITION_FILENAME = Pattern.compile("filename\\*?=(?:UTF-8''|\"?)([^\";]+)\"?", Pattern.CASE_INSENSITIVE);
 
     /** Header names (case-insensitive substrings) that must never be sent to a different origin after a redirect. */
@@ -285,7 +286,31 @@ public class HttpRangeClient {
         }
         applyHeaders(req, headers);
 
-        HttpResponse<InputStream> resp = httpClient.send(req.build(), HttpResponse.BodyHandlers.ofInputStream());
+        boolean rangeRequested = startOffset > 0 || length > 0;
+        HttpResponse<InputStream> resp = send(req.build(), uri);
+        int code = resp.statusCode();
+        if (code == 200 && rangeRequested && (startOffset > 0 || hasIfRange(headers))) {
+            resp.body().close();
+            throw new NonRetryableHttpException("Server ignored HTTP Range request or the remote file changed since it was probed (returned 200 OK)");
+        }
+        InputStream body = new StallGuardInputStream(resp.body(), stallTimeoutMillis);
+
+        // Resuming after a drop needs both Range support and a validator that proves the file is still the same
+        String validator = headers != null && headers.get("If-Range") != null
+                ? headers.get("If-Range")
+                : extractValidator(resp.headers());
+        if (validator == null || !(code == 206 || isAcceptRangesBytes(resp.headers()))) {
+            return body;
+        }
+        long expected = resp.headers().firstValueAsLong("Content-Length").orElse(length > 0 ? length : -1L);
+        long total = code == 206 ? parseTotalFromContentRange(resp.headers()) : expected;
+        return new ResumingInputStream(body, expected, received ->
+                reopen(uri, headers, validator, startOffset + received,
+                        expected < 0 ? -1L : startOffset + expected - 1, total));
+    }
+
+    private HttpResponse<InputStream> send(HttpRequest request, URI uri) throws IOException, InterruptedException {
+        HttpResponse<InputStream> resp = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
         int code = resp.statusCode();
         if (code == 401 || code == 403 || code == 404 || code == 416) {
             resp.body().close();
@@ -295,12 +320,43 @@ public class HttpRangeClient {
             resp.body().close();
             throw new IOException("Transient HTTP stream status " + code + " for " + uri);
         }
-        boolean rangeRequested = startOffset > 0 || length > 0;
-        if (code == 200 && rangeRequested && (startOffset > 0 || hasIfRange(headers))) {
+        return resp;
+    }
+
+    private InputStream reopen(URI uri, Map<String, String> headers, String validator, long from, long endInclusive, long total)
+            throws IOException, InterruptedException {
+        Map<String, String> conditional = new LinkedHashMap<>(headers == null ? Map.of() : headers);
+        conditional.put("If-Range", validator);
+        HttpRequest.Builder req = HttpRequest.newBuilder(uri)
+                .timeout(Duration.ofSeconds(60))
+                .header("Range", "bytes=" + from + "-" + (endInclusive < 0 ? "" : endInclusive))
+                .GET();
+        applyHeaders(req, conditional);
+
+        HttpResponse<InputStream> resp = send(req.build(), uri);
+        String problem = resumeProblem(resp, validator, from, total);
+        if (problem != null) {
             resp.body().close();
-            throw new NonRetryableHttpException("Server ignored HTTP Range request or the remote file changed since it was probed (returned 200 OK)");
+            throw new NonRetryableHttpException("Cannot resume the download at byte " + from + ": " + problem);
         }
         return new StallGuardInputStream(resp.body(), stallTimeoutMillis);
+    }
+
+    private static String resumeProblem(HttpResponse<?> resp, String validator, long from, long total) {
+        if (resp.statusCode() != 206) {
+            return "the server ignored the Range request or the file changed (status " + resp.statusCode() + ")";
+        }
+        Matcher range = CONTENT_RANGE.matcher(resp.headers().firstValue("Content-Range").orElse(""));
+        if (!range.find() || Long.parseLong(range.group(1)) != from) {
+            return "unexpected Content-Range";
+        }
+        if (total > 0 && !"*".equals(range.group(3)) && Long.parseLong(range.group(3)) != total) {
+            return "the file size changed";
+        }
+        // Some servers answer 206 without honouring If-Range
+        boolean isEtag = validator.startsWith("\"");
+        Optional<String> now = resp.headers().firstValue(isEtag ? "ETag" : "Last-Modified");
+        return now.isPresent() && !now.get().equals(validator) ? "the file changed" : null;
     }
 
     @FunctionalInterface
@@ -329,7 +385,7 @@ public class HttpRangeClient {
         }
     }
 
-    private static final class NonRetryableHttpException extends IOException {
+    static final class NonRetryableHttpException extends IOException {
         NonRetryableHttpException(String message) {
             super(message);
         }
