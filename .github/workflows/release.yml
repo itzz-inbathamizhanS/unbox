@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+
+      - name: Check that the tag matches the Maven version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = .\mvnw.cmd -B -q -N help:evaluate '-Dexpression=project.version' '-DforceStdout'
+          if ($LASTEXITCODE -ne 0) { throw "Could not read the project version from pom.xml" }
+          $version = "$version".Trim()
+          if ($env:TAG -cne "v$version") {
+              throw "Tag '$env:TAG' does not match pom.xml version '$version' (expected tag 'v$version')."
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Run tests
+        run: .\mvnw.cmd -B verify
+
+      - name: Build portable Windows apps
+        run: .\scripts\build-exe.ps1
+
+      - name: Assemble release assets
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = Join-Path $PWD "release-assets"
+          New-Item -ItemType Directory -Path $out | Out-Null
+
+          Copy-Item LICENSE dist\desktop\Unbox\
+          Copy-Item LICENSE dist\cli\unbox\
+          Compress-Archive -Path dist\desktop\Unbox -DestinationPath "$out\unbox-desktop-$env:VERSION-windows-x64.zip"
+          Compress-Archive -Path dist\cli\unbox -DestinationPath "$out\unbox-cli-$env:VERSION-windows-x64.zip"
+          Copy-Item unbox-cli\target\unbox-cli.jar "$out\unbox-cli-$env:VERSION.jar"
+
+          $lines = Get-ChildItem $out -File | Sort-Object Name | ForEach-Object {
+              "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          }
+          [IO.File]::WriteAllText("$out\SHA256SUMS.txt", ($lines -join "`n") + "`n")
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+
+  draft-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --title "Unbox $TAG" \
+            --notes "See CHANGELOG.md for features and known limitations. Verify downloads against SHA256SUMS.txt."
