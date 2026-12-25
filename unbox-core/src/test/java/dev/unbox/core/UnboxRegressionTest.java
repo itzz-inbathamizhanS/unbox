@@ -134,8 +134,10 @@ class UnboxRegressionTest {
         assertTrue(Files.isSymbolicLink(out.resolve("app/early.txt")));
         assertEquals("hello", Files.readString(out.resolve("app/early.txt")));
         assertTrue(Files.isSameFile(out.resolve("app/real.txt"), out.resolve("app/hard.txt")));
-        assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(out.resolve("app/run.sh"))));
-        assertFalse((((Integer) Files.getAttribute(out.resolve("app/run.sh"), "unix:mode")) & 04000) != 0);
+        if (tempDir.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            assertEquals("rwxr-xr-x", PosixFilePermissions.toString(Files.getPosixFilePermissions(out.resolve("app/run.sh"))));
+            assertFalse((((Integer) Files.getAttribute(out.resolve("app/run.sh"), "unix:mode")) & 04000) != 0);
+        }
     }
 
     @Test
