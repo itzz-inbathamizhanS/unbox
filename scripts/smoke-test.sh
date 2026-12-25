@@ -46,7 +46,7 @@ extract() {
     [ -n "$found" ] || fail "no $1 archive in dist/release"
     mkdir "$work/$1"
     case "$found" in
-        *.zip) unzip -q "$found" -d "$work/$1" ;;
+        *.zip) "$python" -I -m zipfile -e "$found" "$work/$1" ;; # Git Bash may lack unzip
         *) tar -xzf "$found" -C "$work/$1" ;;
     esac
 }
