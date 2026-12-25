@@ -23,6 +23,7 @@ public record PreflightReport(
         REVERSE_TRUNCATE,
         NTFS_SPARSE_HOLE_PUNCH,
         SPLIT_PART_CLEANUP,
-        KEEP_ORIGINAL
+        KEEP_ORIGINAL,
+        DELETE_AFTER_VERIFY
     }
 }
