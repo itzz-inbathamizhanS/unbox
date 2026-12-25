@@ -24,6 +24,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -154,7 +155,7 @@ public class UnboxEngine {
                 }
             } else if (format == ArchiveFormat.RAR) {
                 try (InputStream stream = httpClient.openStream(probe.finalUri(), options.headers(), 0)) {
-                    RarHandler.extractStream(stream, options, reporter, control, journalPath, journal, null);
+                    RarHandler.extractStream(stream, options, reporter, control, journalPath, journal);
                 }
             } else {
                 throw new IOException("Unsupported remote archive format for " + probe.fileName());
@@ -162,8 +163,10 @@ public class UnboxEngine {
 
             journal.completed = true;
             JournalStore.deleteQuietly(journalPath);
+            List<String> warnings = reporter.warnings();
             reporter.setPhase(ProgressSnapshot.Phase.COMPLETED);
-            reporter.emitNow("", "Completed streaming extraction!");
+            reporter.emitNow("", warnings.isEmpty() ? "Completed streaming extraction!"
+                    : "Completed with " + warnings.size() + " warning(s): " + warnings.get(0));
 
             return new UnboxResult(
                     true,
@@ -174,6 +177,8 @@ public class UnboxEngine {
                     System.currentTimeMillis() - startMs,
                     true,
                     "Stream-extracted directly to " + options.outputDir() + " (0 bytes archive saved)"
+                            + (warnings.isEmpty() ? "" : " with " + warnings.size() + " warning(s)"),
+                    warnings
             );
         } catch (Exception ex) {
             boolean wasCancelled = (ex instanceof java.util.concurrent.CancellationException)
@@ -192,16 +197,40 @@ public class UnboxEngine {
         if (!Files.exists(abs)) {
             throw new IOException("Archive does not exist: " + abs);
         }
+        LocalArchive local = inspect(abs, password);
+        return preflight(local, abs, UnboxOptions.builder(outputDir).password(password).build());
+    }
+
+    private record LocalArchive(
+            ArchiveFormat format,
+            List<Path> volumes,
+            long totalSize,
+            List<ArchiveEntryInfo> entries,
+            RarHandler.RarSet rar
+    ) {
+    }
+
+    private static LocalArchive inspect(Path abs, String password) throws IOException {
         ArchiveFormat format = detectLocalFormat(abs);
-        long totalArchiveSize = computeTotalLocalArchiveSize(abs, format);
-        List<ArchiveEntryInfo> entries = listLocalSafe(abs, format, password);
-        return PreflightAnalyzer.analyzeLocal(abs, outputDir, format, totalArchiveSize, entries, false);
+        if ((format == ArchiveFormat.RAR || format == ArchiveFormat.SPLIT_RAR) && !RarHandler.isRar5(RarHandler.readHead(abs))) {
+            // Reads every volume's headers up front, so a missing volume fails before anything is written
+            RarHandler.RarSet rar = RarHandler.scan(abs, password);
+            format = rar.volumes().size() > 1 ? ArchiveFormat.SPLIT_RAR : ArchiveFormat.RAR;
+            return new LocalArchive(format, rar.volumes(), sizeOf(rar.volumes()), rar.entries(), rar);
+        }
+        List<Path> volumes = format.isSplit() ? SplitVolumeResolver.resolveParts(abs) : List.of(abs);
+        return new LocalArchive(format, volumes, sizeOf(volumes), listLocalSafe(abs, format, password), null);
+    }
+
+    private static PreflightReport preflight(LocalArchive local, Path abs, UnboxOptions options) throws IOException {
+        boolean noPassword = options.password() == null || options.password().isEmpty();
+        return PreflightAnalyzer.analyzeLocal(abs, options.outputDir(), local.format(), local.totalSize(),
+                local.entries(), options.keepArchive(), noPassword, options.holePunchChunkBytes());
     }
 
     public List<ArchiveEntryInfo> listLocal(Path archivePath, String password) throws IOException {
         Path abs = archivePath.toAbsolutePath().normalize();
-        ArchiveFormat format = detectLocalFormat(abs);
-        return listLocalSafe(abs, format, password);
+        return inspect(abs, password).entries();
     }
 
     /**
@@ -219,15 +248,23 @@ public class UnboxEngine {
             throw new IOException("Archive not found: " + abs);
         }
 
+        // Whatever was not selected exists nowhere but in the archive
+        if (options.selectedEntries() != null) {
+            options = options.withKeepArchive();
+        }
+
         refuseToResumeDestroyedArchive(abs, options);
 
-        ArchiveFormat format = detectLocalFormat(abs);
-        long totalArchiveSize = computeTotalLocalArchiveSize(abs, format);
-        List<ArchiveEntryInfo> entries = listLocalSafe(abs, format, options.password());
+        LocalArchive local = inspect(abs, options.password());
+        ArchiveFormat format = local.format();
+        long totalArchiveSize = local.totalSize();
+        List<ArchiveEntryInfo> entries = local.entries();
+        if (!options.keepArchive() && format.isTarFamily()
+                && abs.getFileName().toString().matches("(?i).*\\.(tar|gz|xz|zst|bz2)\\.\\d{3,4}$")) {
+            throw new IOException("Split TAR volumes are not supported; join them first. Nothing was modified.");
+        }
 
-        PreflightReport preflight = PreflightAnalyzer.analyzeLocal(
-                abs, options.outputDir(), format, totalArchiveSize, entries, options.keepArchive()
-        );
+        PreflightReport preflight = preflight(local, abs, options);
         if (!preflight.feasible()) {
             throw new IOException("Preflight check failed: " + preflight.summary());
         }
@@ -247,7 +284,7 @@ public class UnboxEngine {
 
         boolean deletedSource = false;
         long bytesFreed = 0L;
-        List<Path> splitPartsToCleanup = format.isSplit() ? SplitVolumeResolver.resolveParts(abs) : List.of(abs);
+        reporter.bindSource(local.volumes(), journalPath, journal);
 
         try {
             if (format == ArchiveFormat.ZIP) {
@@ -276,21 +313,26 @@ public class UnboxEngine {
                     }
                     // Process front-to-back so completed leading .001/.002 parts can be safely deleted in order
                     splitEntries.sort(java.util.Comparator.comparingLong(org.apache.commons.compress.archivers.zip.ZipArchiveEntry::getLocalHeaderOffset));
+                    var resumed = ExtractionSupport.completedBefore(journal);
                     for (int i = 0; i < splitEntries.size(); i++) {
                         if (control != null) control.checkpoint();
                         var ze = splitEntries.get(i);
                         if (!ExtractionSupport.isSelected(ze.getName(), options.selectedEntries())) continue;
-                        if (journal.completedEntries.contains(ze.getName())) continue;
                         Path target = UnboxUtils.safeResolve(options.outputDir(), ze.getName());
+                        if (ExtractionSupport.alreadyExtracted(resumed, ze.getName(), target, ze.isDirectory(), ze.getSize())) continue;
                         if (ze.isDirectory()) {
-                            Files.createDirectories(target);
+                            ExtractionSupport.createDirectories(target, reporter.isDurableOutputs());
                         } else {
                             try (InputStream in = zipFile.getInputStream(ze)) {
-                                ExtractionSupport.copyStreamVerified(in, target, ze.getCrc(), control, null, reporter, ze.getName());
+                                ExtractionSupport.copyStreamVerified(in, target, ze.getCrc(), ze.getSize(),
+                                        control, null, reporter, ze.getName());
                             }
                         }
                         if (options.selectedEntries() == null && i + 1 < splitEntries.size()) {
                             long nextHeaderOffset = splitEntries.get(i + 1).getLocalHeaderOffset();
+                            if (ch.wouldDelete(nextHeaderOffset)) {
+                                reporter.beforeSourceFree();
+                            }
                             ch.markSequentialCursorAndCleanup(nextHeaderOffset);
                         }
                         ExtractionSupport.recordEntryDone(journalPath, journal, ze.getName(), ch.getBytesFreed());
@@ -305,38 +347,52 @@ public class UnboxEngine {
                     bytesFreed = ch.getBytesFreed();
                 }
             } else if (format == ArchiveFormat.RAR || format == ArchiveFormat.SPLIT_RAR) {
-                byte[] magic = RarHandler.readHead(abs);
-                if (RarHandler.isRar5(magic)) {
+                if (local.rar() == null) {
                     if (options.selectedEntries() != null) {
                         throw new IOException("Selective extraction is not supported for RAR5 archives: the external "
                                 + "7-Zip/UnRAR fallback always extracts everything.");
                     }
                     RarHandler.extractRar5WithSystemTool(abs, options.outputDir(), options.password());
+                    if (!options.keepArchive()) {
+                        reporter.keepSource("", "Output of the external RAR5 extractor cannot be verified");
+                    }
                 } else {
-                    try (InPlaceShrinkChannel ch = new InPlaceShrinkChannel(abs, options.keepArchive());
-                         ForwardHolePunchingInputStream hp = new ForwardHolePunchingInputStream(ch, options.holePunchChunkBytes())) {
-                        RarHandler.extractStream(hp, options, reporter, control, journalPath, journal,
-                                options.keepArchive() ? null : hp);
-                        bytesFreed = ch.getBytesFreed();
+                    RarHandler.extractLocal(local.rar(), options, reporter, control, journalPath, journal);
+                    if (!options.keepArchive() && !local.rar().endMarked()) {
+                        reporter.keepSource("", "A RAR volume has no end-of-archive block, so it cannot be told whether "
+                                + "it is complete");
                     }
                 }
             } else {
                 throw new IOException("Unsupported local archive format: " + abs.getFileName());
             }
 
-            if (!options.keepArchive() && options.selectedEntries() == null) {
-                reporter.setPhase(ProgressSnapshot.Phase.VERIFYING);
-                reporter.emitNow("", "Verifying extracted files against the archive index...");
-                ManifestVerifier.verify(entries, options.outputDir());
-                deletedSource = cleanupPathsAfterVerification(splitPartsToCleanup);
-                bytesFreed = Math.max(bytesFreed, totalArchiveSize);
+            reporter.setPhase(ProgressSnapshot.Phase.VERIFYING);
+            reporter.emitNow("", "Verifying extracted files against the archive index...");
+            var selected = options.selectedEntries();
+            ManifestVerifier.verify(entries.stream()
+                    .filter(e -> ExtractionSupport.isSelected(e.name(), selected))
+                    .toList(), options.outputDir());
+
+            if (!options.keepArchive()) {
+                if (reporter.sourceMustBeKept()) {
+                    reporter.warn("", bytesFreed == 0
+                            ? "The source archive was NOT deleted and is unchanged."
+                            : "The source archive was NOT deleted, but " + UnboxUtils.formatBytes(bytesFreed)
+                            + " of it had already been freed while extracting, so it is no longer a usable archive.");
+                } else {
+                    deletedSource = cleanupPathsAfterVerification(local.volumes());
+                    bytesFreed = Math.max(bytesFreed, totalArchiveSize);
+                }
             }
 
             journal.completed = true;
             JournalStore.deleteQuietly(journalPath);
             reporter.setPhase(ProgressSnapshot.Phase.COMPLETED);
             reporter.setArchiveBytesFreedOrSkipped(bytesFreed);
-            reporter.emitNow("", "Extraction complete!");
+            List<String> warnings = reporter.warnings();
+            reporter.emitNow("", warnings.isEmpty() ? "Extraction complete!"
+                    : "Extraction complete with warnings: " + String.join(" ", warnings.subList(Math.max(0, warnings.size() - 2), warnings.size())));
 
             return new UnboxResult(
                     true,
@@ -347,6 +403,9 @@ public class UnboxEngine {
                     System.currentTimeMillis() - startMs,
                     deletedSource,
                     "Extracted " + reporter.getEntriesDone() + " entries (" + UnboxUtils.formatBytes(reporter.getBytesExtracted()) + ")"
+                            + (options.selectedEntries() != null ? "; source archive kept (selective extraction)" : "")
+                            + (warnings.isEmpty() ? "" : " with " + warnings.size() + " warning(s)"),
+                    warnings
             );
         } catch (Exception ex) {
             boolean wasCancelled = (ex instanceof java.util.concurrent.CancellationException)
@@ -365,15 +424,12 @@ public class UnboxEngine {
         return ArchiveFormat.detectFromMagic(RarHandler.readHead(path));
     }
 
-    private static long computeTotalLocalArchiveSize(Path abs, ArchiveFormat format) throws IOException {
-        if (format.isSplit()) {
-            long sum = 0;
-            for (Path p : SplitVolumeResolver.resolveParts(abs)) {
-                sum += Files.size(p);
-            }
-            return sum;
+    private static long sizeOf(List<Path> volumes) throws IOException {
+        long sum = 0;
+        for (Path p : volumes) {
+            sum += Files.size(p);
         }
-        return Files.size(abs);
+        return sum;
     }
 
     private static List<ArchiveEntryInfo> listLocalSafe(Path abs, ArchiveFormat format, String password) throws IOException {
@@ -453,11 +509,14 @@ public class UnboxEngine {
         try {
             previous = JournalStore.load(journalPath).orElse(null);
         } catch (IOException unreadable) {
-            return;
+            throw new IllegalStateException("The journal '" + journalPath + "' is unreadable, so it is not known whether "
+                    + "'" + archive.getFileName() + "' is still intact. Check the archive, then delete the journal and run again.");
         }
-        if (previous != null && !previous.completed && "LOCAL_SHRINK".equals(previous.mode) && previous.archiveBytesFreed > 0) {
+        if (previous != null && !previous.completed && "LOCAL_SHRINK".equals(previous.mode)
+                && (previous.sourceConsumed || previous.archiveBytesFreed > 0)) {
             throw new IllegalStateException("A previous in-place shrink of '" + archive.getFileName() + "' was interrupted after "
-                    + UnboxUtils.formatBytes(previous.archiveBytesFreed) + " of the archive had already been freed, so it "
+                    + (previous.archiveBytesFreed > 0 ? UnboxUtils.formatBytes(previous.archiveBytesFreed) + " of " : "part of ")
+                    + "the archive had already been freed, so it "
                     + "is no longer an intact archive and cannot be resumed automatically. Files extracted before the "
                     + "interruption are in '" + options.outputDir() + "'. If you want to try anyway, delete '"
                     + journalPath.getFileName() + "' from that folder and run again.");
@@ -469,7 +528,12 @@ public class UnboxEngine {
             String remoteValidator, ExtractionSupport.ProgressReporter reporter
     ) throws IOException {
         if (options.resume()) {
-            var existing = JournalStore.load(journalPath);
+            Optional<UnboxJournal> existing;
+            try {
+                existing = JournalStore.load(journalPath);
+            } catch (IOException unreadable) {
+                existing = Optional.empty(); // destructive runs have already refused above
+            }
             if (existing.isPresent() && !existing.get().completed) {
                 UnboxJournal prior = existing.get();
                 boolean remoteChanged = remoteValidator != null && prior.remoteValidator != null

@@ -22,4 +22,12 @@ public final class UnboxJournal {
     /** Strong ETag / Last-Modified of the remote file when the job started; a mismatch on resume discards the journal. */
     public String remoteValidator;
     public boolean completed;
+    /** Set (durably) before the first byte of a local source archive is freed. */
+    public boolean sourceConsumed;
+    /** Tar symlinks read from the archive but not yet created: target path to link text. */
+    public Map<String, String> pendingLinks = new LinkedHashMap<>();
+    /** Not persisted: whether this process has written the full journal yet (later updates are appended). */
+    public transient boolean persisted;
+    /** Not persisted: pendingLinks changed since the last full save. */
+    public transient boolean unsavedLinks;
 }

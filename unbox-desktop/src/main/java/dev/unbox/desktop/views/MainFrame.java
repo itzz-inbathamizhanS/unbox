@@ -1,6 +1,7 @@
 package dev.unbox.desktop.views;
 
 import dev.unbox.core.model.ArchiveEntryInfo;
+import dev.unbox.core.model.PreflightReport;
 import dev.unbox.core.model.ProgressSnapshot;
 import dev.unbox.core.model.RemoteArchivePreview;
 import dev.unbox.core.model.UnboxOptions;
@@ -230,8 +231,13 @@ public class MainFrame extends JFrame {
         return !job.remote && !job.keepArchive;
     }
 
+    /** RAR archives are only deleted at the very end, so stopping one early loses nothing. */
+    private static boolean losesFilesIfStopped(UnboxJobService.UnboxJob job) {
+        return isClearing(job) && (job.progress.archiveBytesFreedOrSkipped() > 0 || !Format.isRar(job.source));
+    }
+
     private void cancelJob(UnboxJobService.UnboxJob job) {
-        if (isClearing(job)) {
+        if (losesFilesIfStopped(job)) {
             int ans = Widgets.choose(this, "Stop unpacking?",
                     "Stop unpacking " + Format.fileName(job.source) + "? Part of the archive is already gone, "
                             + "so the remaining files may be lost.",
@@ -246,7 +252,7 @@ public class MainFrame extends JFrame {
     private String closeWarning() {
         List<UnboxJobService.UnboxJob> active = jobService.getJobs().stream().filter(MainFrame::isActive).toList();
         StringBuilder s = new StringBuilder("Unbox is still unpacking.");
-        if (active.stream().anyMatch(MainFrame::isClearing)) {
+        if (active.stream().anyMatch(MainFrame::losesFilesIfStopped)) {
             s.append(" An archive is being cleared as it unpacks: part of it is already gone, so files not yet "
                     + "unpacked may be lost.");
         }
@@ -565,11 +571,10 @@ public class MainFrame extends JFrame {
             return;
         }
         if (!keep) {
-            int ans = Widgets.choose(this, "Clear the archive while unpacking?",
-                    archive.getFileName() + " will be deleted piece by piece as its files come out. If this is "
-                            + "interrupted, files not yet unpacked may be lost. Keep the archive if you can't get "
-                            + "it again.",
-                    2, "Unbox and clear", "Keep the archive", "Cancel");
+            boolean atEnd = deletedAtEnd(check.report());
+            int ans = Widgets.choose(this, atEnd ? "Delete the archive after unpacking?" : "Clear the archive while unpacking?",
+                    clearWarning(archive, check.report()),
+                    2, atEnd ? "Unbox and delete" : "Unbox and clear", "Keep the archive", "Cancel");
             if (ans == 1) {
                 composer.keepChoice.setSelected(true);
                 startLocal(archive, outDir, selected, true);
@@ -583,6 +588,19 @@ public class MainFrame extends JFrame {
             return;
         }
         jobService.submitLocal(archive, options(outDir, selected, keep), check.report().archiveSizeBytes());
+    }
+
+    private static boolean deletedAtEnd(PreflightReport report) {
+        return report.strategy() == PreflightReport.ShrinkStrategy.DELETE_AFTER_VERIFY;
+    }
+
+    private static String clearWarning(Path archive, PreflightReport report) {
+        if (deletedAtEnd(report)) {
+            return archive.getFileName() + " will be deleted once all its files are unpacked and checked. "
+                    + "If they can't be checked, it is kept.";
+        }
+        return archive.getFileName() + " will be deleted piece by piece as its files come out. If this is "
+                + "interrupted, files not yet unpacked may be lost. Keep the archive if you can't get it again.";
     }
 
     private boolean askPassword() {

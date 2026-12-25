@@ -20,6 +20,7 @@ import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.Insets;
 import java.awt.geom.RoundRectangle2D;
+import java.util.List;
 
 /** One job. Components are made once; updates only change their contents. */
 final class JobRow extends Widgets.Stack {
@@ -113,6 +114,7 @@ final class JobRow extends Widgets.Stack {
                 || phase == ProgressSnapshot.Phase.INDEXING);
         // Asked to clear, but the engine left the archive in place because something didn't check out
         boolean archiveLeft = done && clearing() && job.result != null && !job.result.archiveDeleted();
+        List<String> warnings = done && job.result != null ? job.result.warnings() : List.of();
         long total = p.totalBytesExpected();
         long got = p.bytesExtracted();
         long freed = p.archiveBytesFreedOrSkipped();
@@ -120,9 +122,10 @@ final class JobRow extends Widgets.Stack {
         String word;
         String kind = "";
         if (done) {
-            word = "Unboxed";
-            kind = "done";
-            state.setColor(UnboxTheme::success);
+            boolean clean = warnings.isEmpty() && !archiveLeft;
+            word = clean ? "Unboxed" : "Unboxed with warnings";
+            kind = clean ? "done" : "warned";
+            state.setColor(clean ? UnboxTheme::success : UnboxTheme::warn);
         } else if (failed) {
             word = "Failed";
             kind = "failed";
@@ -146,6 +149,7 @@ final class JobRow extends Widgets.Stack {
             iconState = kind;
             Icon icon = switch (kind) {
                 case "done" -> Icons.check(UnboxTheme::success);
+                case "warned" -> Icons.warning(UnboxTheme::warn);
                 case "failed" -> Icons.cross(UnboxTheme::danger);
                 case "stopped" -> Icons.cross(UnboxTheme::muted);
                 default -> null;
@@ -169,7 +173,9 @@ final class JobRow extends Widgets.Stack {
             if (job.remote && freed > 0) {
                 second = Format.size(freed) + " of archive never saved to disk";
             } else if (archiveLeft) {
-                second = "The archive wasn't deleted. Check the files before you remove it yourself.";
+                second = freed > 0
+                        ? "The archive wasn't deleted, but part of it is gone, so it can't be unpacked again."
+                        : "The archive wasn't deleted and hasn't changed.";
             } else if (clearing() && freed > 0) {
                 second = Format.size(freed) + " of archive cleared from disk";
             }
@@ -212,7 +218,12 @@ final class JobRow extends Widgets.Stack {
             String raw = job.error != null ? job.error : p.message();
             why = plainReason(raw);
             then = adviceFor(raw, freed);
+            reason.setColor(UnboxTheme::danger);
             reason.setToolTipText(raw);
+        } else if (!warnings.isEmpty()) {
+            why = warningText(warnings);
+            reason.setColor(UnboxTheme::warn);
+            reason.setToolTipText(String.join("\n", warnings));
         }
         show(reason, why);
         show(advice, then);
@@ -234,6 +245,15 @@ final class JobRow extends Widgets.Stack {
         if (target.isVisible() != visible) {
             target.setVisible(visible);
         }
+    }
+
+    /** The first warnings about files; what happened to the archive has its own line. */
+    static String warningText(List<String> warnings) {
+        List<String> files = warnings.stream().filter(w -> !w.startsWith("The source archive was NOT deleted")).toList();
+        if (files.size() <= 2) {
+            return String.join("\n", files);
+        }
+        return files.get(0) + "\nand " + (files.size() - 1) + " more. Point here to read them all.";
     }
 
     static String plainReason(String raw) {

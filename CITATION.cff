@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+type: software
+title: "Unbox: Zero-Overhead Streaming Download Extraction and In-Place Archive Unpacking"
+authors:
+  - family-names: "S"
+    given-names: "Inbathamizhan"
+    affiliation: "Department of Computer Science and Engineering, Kalasalingam Academy of Research and Education, Virudhunagar, Tamil Nadu, India"
+    orcid: "https://orcid.org/0009-0008-3813-4772"
+version: "0.1.0"
+license: MIT
+repository-code: "https://github.com/itzz-inbathamizhanS/unbox"
+keywords:
+  - streaming decompression
+  - HTTP range requests
+  - sparse files
+  - in-place extraction
+  - archive formats
+  - storage optimization

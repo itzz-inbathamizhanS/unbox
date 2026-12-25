@@ -291,7 +291,6 @@ class UnboxEngineTest {
                     ProgressSnapshot.Listener.noop(), new JobControl());
             assertTrue(res.success());
             assertEquals(bigStored.length, Files.size(bigOut.resolve("large/model.bin")));
-            assertTrue(dev.unbox.core.fs.NtfsSparseSupport.isSparseSupported(bigOut));
         } finally {
             bigServer.stop(0);
         }

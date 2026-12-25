@@ -76,7 +76,7 @@ public record SpacePlan(
         long usual = keep || !known ? -1 : estimatedOutput;
         long files = known ? Math.max(0, extraNeeded - SPARE) : -1;
         // The archive's own space comes back at the end, but only helps when it is on the output drive
-        long returned = keep || has(warnings, "different drive") ? 0 : archiveBytes;
+        long returned = keep || has(warnings, "different drive") || has(warnings, "RAR5") ? 0 : archiveBytes;
         long after = known ? Math.max(0, free + returned - estimatedOutput) : -1;
         return new SpacePlan(State.CHECKED, keep, usual, files, free, known ? extraNeeded : -1, after,
                 estimated, null, note, details);
@@ -104,7 +104,10 @@ public record SpacePlan(
             return "The output folder is on another drive, so clearing the archive won't make room.";
         }
         if (has(warnings, "RAR5")) {
-            return "RAR5 can't be cleared as it unpacks. You need room for all the files.";
+            return "RAR5 archives are always kept. You need room for all the files.";
+        }
+        if (has(warnings, "RAR volumes are only deleted")) {
+            return "RAR archives are deleted only after everything is unpacked. You need room for all the files.";
         }
         if (has(warnings, "Sparse hole-punching requires")) {
             return "This drive can't free space inside a file, so you need room for all the files.";

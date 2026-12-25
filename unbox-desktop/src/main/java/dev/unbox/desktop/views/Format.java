@@ -1,5 +1,6 @@
 package dev.unbox.desktop.views;
 
+import java.util.Locale;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
@@ -128,5 +129,10 @@ public final class Format {
             }
         }
         return best;
+    }
+
+    /** A RAR archive by name, including old-style volumes such as .r00. */
+    static boolean isRar(String source) {
+        return fileName(source).toLowerCase(Locale.ROOT).matches(".*\\.(rar|r\\d{2,3})");
     }
 }

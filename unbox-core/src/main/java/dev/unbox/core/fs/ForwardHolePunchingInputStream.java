@@ -15,10 +15,29 @@ public class ForwardHolePunchingInputStream extends InputStream {
     private final long chunkBytes;
     private long readCursor = 0;
     private long punchedUpTo = 0;
+    private final boolean sparseCapable;
+    private PunchListener beforePunch = () -> {};
+    private boolean stopped;
+
+    /** Invoked before each punch; throwing aborts the punch. */
+    @FunctionalInterface
+    public interface PunchListener {
+        void beforePunch() throws IOException;
+    }
 
     public ForwardHolePunchingInputStream(InPlaceShrinkChannel channel, long chunkBytes) {
         this.channel = channel;
         this.chunkBytes = Math.max(1024L * 1024L, chunkBytes);
+        this.sparseCapable = NtfsSparseSupport.isSparseSupported(channel.path());
+    }
+
+    public void onBeforePunch(PunchListener listener) {
+        this.beforePunch = listener;
+    }
+
+    /** Leaves everything not yet punched intact from now on. */
+    public void stopPunching() {
+        stopped = true;
     }
 
     @Override
@@ -41,7 +60,9 @@ public class ForwardHolePunchingInputStream extends InputStream {
 
     private void maybePunchBehind() throws IOException {
         long safeEnd = readCursor - SAFETY_TAIL_BYTES;
-        if (safeEnd - punchedUpTo >= chunkBytes) {
+        if (!stopped && sparseCapable && safeEnd - punchedUpTo >= chunkBytes
+                && NtfsSparseSupport.alignDown(safeEnd) > NtfsSparseSupport.alignUp(punchedUpTo)) {
+            beforePunch.beforePunch();
             long freed = channel.punchHole(punchedUpTo, safeEnd);
             if (freed > 0) {
                 punchedUpTo = NtfsSparseSupport.alignDown(safeEnd);

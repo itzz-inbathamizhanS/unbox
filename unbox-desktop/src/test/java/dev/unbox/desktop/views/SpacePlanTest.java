@@ -1,8 +1,13 @@
 package dev.unbox.desktop.views;
 
 import dev.unbox.core.model.ArchiveEntryInfo;
+import dev.unbox.core.model.ArchiveFormat;
+import dev.unbox.core.preflight.PreflightAnalyzer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
 
@@ -123,5 +128,37 @@ class SpacePlanTest {
                 Set.of("small.txt"), 10 * GB, false);
         assertEquals(1000, p.unboxBytes());
         assertTrue(p.fits());
+    }
+
+    /** The plain notes depend on the wording of the core warnings, so check them against real reports. */
+    @Test
+    void rarNotesMatchTheRealWarnings(@TempDir Path dir) throws Exception {
+        Path rar4 = Files.write(dir.resolve("old.rar"), new byte[]{'R', 'a', 'r', '!', 0x1A, 7, 0, 0});
+        Path rar5 = Files.write(dir.resolve("new.rar"), new byte[]{'R', 'a', 'r', '!', 0x1A, 7, 1, 0});
+        List<ArchiveEntryInfo> entries = List.of(new ArchiveEntryInfo("a", 5_000_000, 4_000_000, false, 0, 0, false));
+        SpacePlan old = SpacePlan.local(PreflightAnalyzer.analyzeLocal(rar4, dir, ArchiveFormat.RAR, 4_000_000,
+                entries, false), false, false);
+        SpacePlan recent = SpacePlan.local(PreflightAnalyzer.analyzeLocal(rar5, dir, ArchiveFormat.RAR, 4_000_000,
+                entries, false), false, false);
+        assertTrue(old.note().startsWith("RAR archives are deleted only after"), old.note());
+        assertTrue(recent.note().startsWith("RAR5 archives are always kept"), recent.note());
+        assertEquals(5_000_000, old.unboxBytes());
+        assertEquals(4_000_000, old.afterBytes() - old.freeBytes() + 5_000_000);
+        assertEquals(-5_000_000, recent.afterBytes() - recent.freeBytes());
+    }
+
+    @Test
+    void warningsLeaveTheArchiveLineOut() {
+        String kept = "The source archive was NOT deleted and is unchanged.";
+        assertEquals("", JobRow.warningText(List.of(kept)));
+        assertEquals("a", JobRow.warningText(List.of("a", kept)));
+        assertTrue(JobRow.warningText(List.of("a", "b", "c", kept)).startsWith("a\nand 2 more"));
+    }
+
+    @Test
+    void rarNames() {
+        assertTrue(Format.isRar("/x/movie.part1.RAR"));
+        assertTrue(Format.isRar("C:\\x\\movie.r00"));
+        assertFalse(Format.isRar("/x/rar.zip"));
     }
 }

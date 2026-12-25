@@ -18,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * SeekableByteChannel-backed 7z extractor supporting remote HTTP Range streaming
@@ -77,6 +78,7 @@ final class SevenZipHandler {
             }
 
             long lastPunchedPos = 32L; // Preserve 7z 32-byte start signature while scanning
+            Set<String> resumed = ExtractionSupport.completedBefore(journal);
             SevenZArchiveEntry entry;
             while ((entry = sevenZ.getNextEntry()) != null) {
                 if (control != null) {
@@ -86,17 +88,17 @@ final class SevenZipHandler {
                 if (!ExtractionSupport.isSelected(name, options.selectedEntries())) {
                     continue;
                 }
-                if (journal != null && journal.completedEntries.contains(name)) {
+                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
+                if (ExtractionSupport.alreadyExtracted(resumed, name, target, entry.isDirectory(), entry.getSize())) {
                     continue;
                 }
-
-                Path target = UnboxUtils.safeResolve(options.outputDir(), name);
                 if (entry.isDirectory()) {
-                    Files.createDirectories(target);
+                    ExtractionSupport.createDirectories(target, reporter.isDurableOutputs());
                 } else {
                     reporter.setPhase(ProgressSnapshot.Phase.EXTRACTING);
                     try (InputStream entryStream = sevenZ.getInputStream(entry)) {
-                        ExtractionSupport.copyStream(entryStream, target, control, null, reporter, name);
+                        ExtractionSupport.copyStreamVerified(entryStream, target, -1L, entry.getSize(),
+                                control, null, reporter, name);
                     }
                 }
 
@@ -105,6 +107,7 @@ final class SevenZipHandler {
                     long currentPos = shrinkChannel.position();
                     long safeEnd = currentPos - (4L * 1024L * 1024L);
                     if (safeEnd - lastPunchedPos >= options.holePunchChunkBytes()) {
+                        reporter.beforeSourceFree();
                         long delta = shrinkChannel.punchHole(lastPunchedPos, safeEnd);
                         if (delta > 0) {
                             lastPunchedPos = NtfsSparseSupport.alignDown(safeEnd);
@@ -113,6 +116,9 @@ final class SevenZipHandler {
                     freed = shrinkChannel.getBytesFreed();
                     reporter.setArchiveBytesFreedOrSkipped(freed);
                 } else if (channel instanceof SplitSeekableChannel splitChannel) {
+                    if (splitChannel.wouldDelete(splitChannel.position())) {
+                        reporter.beforeSourceFree();
+                    }
                     splitChannel.markSequentialCursorAndCleanup(splitChannel.position());
                     freed = splitChannel.getBytesFreed();
                     reporter.setArchiveBytesFreedOrSkipped(freed);
