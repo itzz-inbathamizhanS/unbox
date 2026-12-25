@@ -7,12 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.0] - 2026-12-25
 
+**Update from 0.1.0: it can destroy `.7z` files.** If you must keep using 0.1.0, always choose to keep the archive
+(`--keep-archive`) for `.7z` and `.7z.001` files.
+
 ### Fixed
 
 - **Data loss with 7z archives.** Extracting a `.7z` or `.7z.001` archive in place could erase parts of the
   archive that were still needed. It happened with archives over about 70 MB (or larger than one volume) that
-  start with a folder or an empty file, or that hold several files in one solid block. Version 0.1.0 is affected:
-  use `--keep-archive` there, or update.
+  start with a folder or an empty file, or that hold several files in one solid block. Version 0.1.0 is affected.
 - An archive that cannot be fully extracted (an unsupported compression method, a file that needs a password, or
   a file name this system cannot store) is now refused before anything is erased from it. For ZIP and 7z, the
   extraction used to stop halfway, after part of the archive was gone.
