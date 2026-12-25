@@ -15,7 +15,7 @@ unbox/
 ├── unbox-core/                    # Shared pure-Java 21 extraction & shrink engine
 │   ├── archive/                   # UnboxEngine, ZipHandler, TarStreamHandler, SevenZipHandler, RarHandler, Split*
 │   ├── fs/                        # NtfsSparseSupport (NTFS FSCTL_SET_ZERO_DATA + Linux fallocate), InPlaceShrinkChannel
-│   ├── http/                      # HttpRangeClient (retry/backoff), HttpRangeSeekableChannel (LRU cache)
+│   ├── http/                      # HttpRangeClient (retry/backoff), ResumingInputStream (reconnect via Range + If-Range), HttpRangeSeekableChannel (LRU cache)
 │   ├── journal/                   # Atomic .unbox-journal checkpoint persistence
 │   ├── model/                     # ArchiveFormat, UnboxOptions, JobControl, PreflightReport, ProgressSnapshot
 │   ├── preflight/                 # Free-space & sparse-filesystem analyzer
@@ -38,5 +38,6 @@ unbox/
 2. **Continuous Range Payload Streaming & Parallel `STORED` Chunks:** Rather than issuing thousands of small block reads, `ZipHandler` resolves the 30-byte Local File Header once per entry and opens a continuous `Range` stream (`STORED` directly or `DEFLATED` via `InflaterInputStream`). `STORED` entries ≥ 32 MB stream in resumable 16 MB chunks directly into a `.unbox-part` `FileChannel` and verify `CRC32` before atomic promotion.
 3. **In-Place Local Shrink Strategies:**
    * **ZIP:** Reverse tail-truncation (highest `localHeaderOffset` → byte 0, `FileChannel.truncate()` after each verified entry) plus mid-entry NTFS sparse punching for giant individual entries.
-   * **TAR / TAR.* / 7z / RAR4:** Forward sparse hole-punching (`FSCTL_SET_SPARSE` + `FSCTL_SET_ZERO_DATA` on Windows NTFS/ReFS; `fallocate(FALLOC_FL_PUNCH_HOLE)` on Linux) in 64 KB-aligned clusters behind the read cursor.
-   * **Split Volumes (`.001` / `.partN.rar`):** Virtual stitched channel that removes completed leading volumes sequentially and records all parts upfront for deterministic final cleanup.
+   * **TAR / TAR.* / 7z:** Forward sparse hole-punching (`FSCTL_SET_SPARSE` + `FSCTL_SET_ZERO_DATA` on Windows NTFS/ReFS; `fallocate(FALLOC_FL_PUNCH_HOLE)` on Linux) in 64 KB-aligned clusters behind the read cursor.
+   * **RAR4:** No hole-punching. `RarHandler` reads the volumes in place through junrar, extracts every entry in full, checks the files against the archive index, and deletes the volumes only after that. **RAR5:** Extracted by an installed 7-Zip or UnRAR; the archive is kept.
+   * **Split Volumes (`.zip.001` / `.7z.001`):** Virtual stitched channel that removes completed leading volumes sequentially and records all parts upfront for deterministic final cleanup. Split TAR is refused for in-place extraction unless `--keep-archive` is given.

@@ -6,12 +6,15 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, windows-latest ]
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -24,8 +27,8 @@ jobs:
           java-version: 21
           cache: maven
 
-      - name: Build & run unit/integration tests (Linux)
-        if: runner.os == 'Linux'
+      - name: Build & run unit/integration tests (Linux, macOS)
+        if: runner.os != 'Windows'
         run: |
           chmod +x mvnw
           ./mvnw test package
@@ -33,13 +36,15 @@ jobs:
 
       - name: Build & run unit/integration tests (Windows)
         if: runner.os == 'Windows'
+        shell: pwsh
         run: .\mvnw.cmd test package
 
-      - name: Run real-time environment simulation suite (Linux)
-        if: runner.os == 'Linux'
+      - name: Run real-time environment simulation suite (Linux, macOS)
+        if: runner.os != 'Windows'
         run: java -cp "unbox-core/target/test-classes:unbox-cli/target/unbox-cli.jar" dev.unbox.core.UnboxSimulationRunner
         shell: bash
 
       - name: Run real-time environment simulation suite (Windows)
         if: runner.os == 'Windows'
+        shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts\run-simulation.ps1

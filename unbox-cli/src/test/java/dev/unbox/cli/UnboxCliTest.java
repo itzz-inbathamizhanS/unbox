@@ -40,4 +40,11 @@ class UnboxCliTest {
             }
         }
     }
+
+    @Test
+    void versionComesFromTheBuild() {
+        StringWriter out = new StringWriter();
+        assertEquals(0, UnboxCliApplication.commandLine().setOut(new PrintWriter(out)).execute("--version"));
+        assertTrue(out.toString().strip().matches("Unbox CLI \\d+\\.\\d+\\.\\d+\\S*"), out.toString());
+    }
 }

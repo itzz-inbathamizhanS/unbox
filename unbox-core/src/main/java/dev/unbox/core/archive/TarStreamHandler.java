@@ -323,6 +323,9 @@ final class TarStreamHandler {
                 if (!Files.isRegularFile(existing, LinkOption.NOFOLLOW_LINKS)) {
                     return "its target is not an extracted file";
                 }
+                if (reporter.collides(target)) {
+                    return "another entry differs from it only in letter case";
+                }
                 if (!(Files.exists(target) && Files.isSameFile(existing, target))) {
                     reporter.refuseToOverwriteSource(target);
                     ExtractionSupport.createDirectories(target.getParent(), reporter.isDurableOutputs());
@@ -369,6 +372,9 @@ final class TarStreamHandler {
                     TarLinks.requireParentInside(root, target);
                     reporter.refuseToOverwriteSource(target);
                     Files.createDirectories(target.getParent());
+                    if (reporter.collides(target)) {
+                        throw new IOException("another entry differs from it only in letter case");
+                    }
                     Files.deleteIfExists(target); // fails, and is reported, for a non-empty directory
                     Files.createSymbolicLink(target, target.getFileSystem().getPath(link.linkText()));
                     created.put(target, link);

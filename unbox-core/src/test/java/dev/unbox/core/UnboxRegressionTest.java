@@ -216,6 +216,25 @@ class UnboxRegressionTest {
         assertEquals("newer", Files.readString(out.resolve("a.txt")));
     }
 
+    @Test
+    void entriesThatDifferOnlyInLetterCaseAreBothKept() throws Exception {
+        Path tar = tar("case.tar", t -> {
+            file(t, "Notes.txt", "upper".getBytes(), 0644);
+            file(t, "notes.txt", "lower".getBytes(), 0644);
+        });
+        Path out = tempDir.resolve("out");
+        UnboxResult res = unpack(tar, out);
+
+        assertTrue(res.archiveDeleted(), res.warnings().toString());
+        List<String> contents = new ArrayList<>();
+        try (var files = Files.list(out)) {
+            for (Path p : files.filter(p -> !p.getFileName().toString().startsWith(".")).toList()) {
+                contents.add(Files.readString(p));
+            }
+        }
+        assertEquals(List.of("lower", "upper"), contents.stream().sorted().toList());
+    }
+
     // ---- 3. end-of-archive marker ----------------------------------------------------------------------------
 
     @Test

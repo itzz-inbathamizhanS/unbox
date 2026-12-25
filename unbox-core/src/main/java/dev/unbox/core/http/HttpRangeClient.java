@@ -1,5 +1,7 @@
 package dev.unbox.core.http;
 
+import dev.unbox.core.util.UnboxVersion;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -392,7 +394,7 @@ public class HttpRangeClient {
     }
 
     private static void applyHeaders(HttpRequest.Builder builder, Map<String, String> headers) {
-        builder.header("User-Agent", "Unbox/0.1");
+        builder.header("User-Agent", "Unbox/" + UnboxVersion.VERSION);
         if (headers != null) {
             for (Map.Entry<String, String> entry : headers.entrySet()) {
                 if (entry.getKey() != null && entry.getValue() != null) {

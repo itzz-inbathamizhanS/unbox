@@ -9,6 +9,7 @@ import dev.unbox.core.model.RemoteArchivePreview;
 import dev.unbox.core.model.UnboxOptions;
 import dev.unbox.core.model.UnboxResult;
 import dev.unbox.core.util.UnboxUtils;
+import dev.unbox.core.util.UnboxVersion;
 import picocli.CommandLine;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
@@ -30,7 +31,7 @@ import java.util.concurrent.Callable;
 @Command(
         name = "unbox",
         mixinStandardHelpOptions = true,
-        version = "Unbox CLI 0.1.0",
+        versionProvider = UnboxCliApplication.VersionProvider.class,
         description = "Zero-overhead streaming download extractor and in-place archive unpacker.",
         subcommands = {
                 UnboxCliApplication.GetCommand.class,
@@ -64,6 +65,13 @@ public class UnboxCliApplication implements Runnable {
             return 1;
         });
         return cli;
+    }
+
+    static class VersionProvider implements CommandLine.IVersionProvider {
+        @Override
+        public String[] getVersion() {
+            return new String[]{"Unbox CLI " + UnboxVersion.VERSION};
+        }
     }
 
     @Override

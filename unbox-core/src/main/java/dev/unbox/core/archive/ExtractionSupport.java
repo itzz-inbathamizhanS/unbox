@@ -17,9 +17,13 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -256,10 +260,15 @@ final class ExtractionSupport {
                 throw new IOException(kept == null ? problem : problem
                         + " (part of the archive had already been freed, so the unverified output was kept at " + kept + ")");
             }
-            Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
+            Path written = target;
+            if (reporter != null) {
+                written = reporter.promote(part, target, entryName);
+            } else {
+                Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
+            }
             done = true;
             if (durable) {
-                syncDirectoryQuietly(target.getParent());
+                syncDirectoryQuietly(written.getParent());
             }
         }
 
@@ -391,6 +400,7 @@ final class ExtractionSupport {
         private FileOutputStream currentOutput;
         private Path currentOutputDir;
         private boolean outputExposed;
+        private final Map<String, Path> promoted = new HashMap<>();
 
         ProgressReporter(ProgressSnapshot.Listener listener, long totalBytesExpected, int totalEntries) {
             this.listener = listener == null ? ProgressSnapshot.Listener.noop() : listener;
@@ -423,6 +433,43 @@ final class ExtractionSupport {
                             + "); choose a different output folder.");
                 }
             }
+        }
+
+        /**
+         * Moves a verified file into place. On a file system that ignores letter case (the default on macOS and
+         * Windows) two entries such as "A.txt" and "a.txt" name the same file; the later one is then written under a
+         * numbered name, so that neither is lost when the source is deleted.
+         */
+        synchronized Path promote(Path part, Path target, String entryName) throws IOException {
+            Path written = target;
+            if (collides(target)) {
+                String file = target.getFileName().toString();
+                int dot = file.lastIndexOf('.');
+                String stem = dot > 0 ? file.substring(0, dot) : file;
+                String extension = dot > 0 ? file.substring(dot) : "";
+                for (int i = 2; Files.exists(written, LinkOption.NOFOLLOW_LINKS); i++) {
+                    written = target.resolveSibling(stem + " (" + i + ")" + extension);
+                }
+                warn(entryName, "'" + entryName + "' differs only in letter case from another entry and was saved as "
+                        + written.getFileName());
+            }
+            Files.move(part, written, StandardCopyOption.REPLACE_EXISTING);
+            promoted.put(foldName(written), written);
+            return written;
+        }
+
+        /** True if target is, on disk, a file this run already wrote for a differently spelled entry name. */
+        synchronized boolean collides(Path target) throws IOException {
+            Path previous = promoted.get(foldName(target));
+            return previous != null && !previous.toString().equals(target.toString())
+                    && Files.exists(previous, LinkOption.NOFOLLOW_LINKS)
+                    && Files.exists(target, LinkOption.NOFOLLOW_LINKS)
+                    && Files.isSameFile(previous, target);
+        }
+
+        private static String foldName(Path path) {
+            return Normalizer.normalize(path.toString(), Normalizer.Form.NFC)
+                    .toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT);
         }
 
         private synchronized void openOutput(FileOutputStream out, Path dir) {
@@ -463,7 +510,7 @@ final class ExtractionSupport {
             }
         }
 
-        void warn(String entry, String message) {
+        synchronized void warn(String entry, String message) {
             warnings.add(message);
             emit(entry, bytesExtracted.get(), message);
         }
