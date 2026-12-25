@@ -48,3 +48,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts\run-simulation.ps1
+
+      - name: Unpack large real archives in place and compare every file
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ] && ! command -v 7z >/dev/null && ! command -v 7zz >/dev/null; then
+            brew install sevenzip
+          fi
+          "$(command -v python3 || command -v python)" scripts/test-real-archives.py unbox-cli/target/unbox-cli.jar
