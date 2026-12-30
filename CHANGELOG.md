@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Data loss on nearly full Btrfs drives (Linux).** The space check could say yes, and the run then stopped with "No
+  space left on device" after part of the archive was gone. Btrfs sets aside free space for itself while files are
+  written, so the check now asks for more: a quarter of the drive's size, at most 2 GB, plus 128 MB for archives that
+  are not split.
+- An archive that shares its data with a copy or a snapshot (Btrfs and XFS on Linux) frees no space when it is
+  cleared. The check now asks for room for all the files in that case.
+- The check now counts the whole disk blocks that files occupy, which adds up with many small files.
+- The amount shown as freed no longer counts some of the space twice.
+
 ## [0.2.0] - 2026-12-25
 
 **Update from 0.1.0: it can destroy `.7z` files.** If you must keep using 0.1.0, always choose to keep the archive

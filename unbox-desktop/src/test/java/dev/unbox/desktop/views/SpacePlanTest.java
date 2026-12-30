@@ -130,6 +130,16 @@ class SpacePlanTest {
         assertTrue(p.fits());
     }
 
+    @Test
+    void sharedArchiveNoteMatchesTheRealWarning(@TempDir Path dir) throws Exception {
+        Path zip = Files.write(dir.resolve("a.zip"), new byte[]{1});
+        List<ArchiveEntryInfo> entries = List.of(new ArchiveEntryInfo("a", 4096, 4096, false, 0, 0, false));
+        SpacePlan p = SpacePlan.local(PreflightAnalyzer.analyzeLocal(zip, dir, ArchiveFormat.ZIP, 4096, entries,
+                false, true, 1 << 20, List.of(), true), false, false);
+        assertTrue(p.note().startsWith("A copy or snapshot uses the same data"), p.note());
+        assertEquals(p.freeBytes() - 4096, p.afterBytes());
+    }
+
     /** The plain notes depend on the wording of the core warnings, so check them against real reports. */
     @Test
     void rarNotesMatchTheRealWarnings(@TempDir Path dir) throws Exception {

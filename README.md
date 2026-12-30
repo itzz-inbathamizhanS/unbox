@@ -148,7 +148,7 @@ unbox unpack D:\Downloads\pack.zip.001 -o D:\Out -y
 * **Is shrinking an archive in place resumable?**  
   **No.** Once archive data has been freed the archive is no longer intact (a ZIP loses its central directory, a `.tar.gz` its stream header). If a shrink is interrupted (cancel, crash, power loss, disk full) the not-yet-extracted remainder may be unrecoverable; Unbox refuses to "resume" such a job and tells you why. If a shrink fails after archive data was freed while a file was being written, the partial output of that file is kept as `*.unbox-partial` instead of being deleted. Extracted files are fsynced before the matching source bytes are freed, but only use in-place shrinking on archives you can re-download, or pass `--keep-archive`. Selective extraction (`--only`) always keeps the archive.
 * **Can I shrink `.tar.gz` or `.7z` on a FAT32 or exFAT USB drive?**  
-  Windows sparse cluster deallocation (`FSCTL_SET_ZERO_DATA`) requires **NTFS** or **ReFS** (and on Linux requires `ext4`/`xfs`/`btrfs`/`f2fs`). The space check automatically detects filesystem capability and warns you before touching your archive.
+  Windows sparse cluster deallocation (`FSCTL_SET_ZERO_DATA`) requires **NTFS** or **ReFS** (and on Linux requires `ext4`/`xfs`/`btrfs`/`f2fs`). The space check automatically detects filesystem capability and warns you before touching your archive. On `btrfs` it asks for up to 2.1 GB of extra free space, because Btrfs sets some aside for itself.
 * **How do I see the full error?**  
   Add `--debug` to any command to print the stack trace of an error. Without it, Unbox prints a one-line message.
 * **Why does a 100 Mbps connection show ~11–12 MB/s?**  

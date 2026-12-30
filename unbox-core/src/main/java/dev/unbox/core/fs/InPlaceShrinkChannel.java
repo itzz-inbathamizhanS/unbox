@@ -6,6 +6,8 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -20,6 +22,7 @@ public class InPlaceShrinkChannel implements SeekableByteChannel {
     private final FileChannel delegate;
     private final boolean readOnly;
     private final AtomicLong bytesFreed = new AtomicLong();
+    private final List<long[]> punched = new ArrayList<>(); // [start, end), never overlapping
     private long trackEnd = -1;
     private long highWater = -1;
 
@@ -44,7 +47,11 @@ public class InPlaceShrinkChannel implements SeekableByteChannel {
             return 0L;
         }
         long freed = NtfsSparseSupport.punchHole(path, startOffset, endOffset);
-        bytesFreed.addAndGet(freed);
+        if (freed > 0) {
+            long start = NtfsSparseSupport.alignUp(Math.max(0L, startOffset));
+            punched.add(new long[]{start, start + freed});
+            bytesFreed.addAndGet(freed);
+        }
         return freed;
     }
 
@@ -56,6 +63,12 @@ public class InPlaceShrinkChannel implements SeekableByteChannel {
         if (newSize >= 0 && newSize < before) {
             delegate.truncate(newSize);
             long diff = before - newSize;
+            // What had been punched out of the removed tail was counted then
+            for (long[] hole : punched) {
+                diff -= Math.max(0L, hole[1] - Math.max(hole[0], newSize));
+                hole[1] = Math.max(hole[0], Math.min(hole[1], newSize));
+            }
+            punched.removeIf(hole -> hole[0] == hole[1]);
             bytesFreed.addAndGet(diff);
             return diff;
         }

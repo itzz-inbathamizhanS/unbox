@@ -2,6 +2,7 @@ package dev.unbox.core.fs;
 
 import com.sun.jna.Memory;
 import com.sun.jna.Native;
+import com.sun.jna.NativeLong;
 import com.sun.jna.Pointer;
 import com.sun.jna.Structure;
 import com.sun.jna.platform.win32.WinBase;
@@ -165,6 +166,70 @@ public final class NtfsSparseSupport {
         }
     }
 
+    /**
+     * Whether other files or snapshots use some of this file's data as well (a reflink copy, or a Btrfs snapshot).
+     * Punching, truncating or deleting such a file does not give its space back. Known for Btrfs and XFS on Linux,
+     * where true is also returned if it cannot be determined; false everywhere else.
+     */
+    public static boolean sharesData(Path file) {
+        if (!IS_LINUX) {
+            return false;
+        }
+        try {
+            String fsType = Files.getFileStore(file).type().toLowerCase(Locale.ROOT);
+            return (fsType.contains("btrfs") || fsType.contains("xfs")) && linuxSharesExtents(file);
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
+    /** Walks the file's extent map (FS_IOC_FIEMAP). */
+    private static boolean linuxSharesExtents(Path file) {
+        final int O_RDONLY = 0;
+        final long FS_IOC_FIEMAP = 0xC020660BL;
+        final int FIEMAP_FLAG_SYNC = 0x1;
+        final int FIEMAP_EXTENT_LAST = 0x1;
+        final int FIEMAP_EXTENT_SHARED = 0x2000;
+        final int headerBytes = 32;
+        final int extentBytes = 56;
+        final int extentCount = 512;
+        int fd = LinuxLibC.INSTANCE.open(file.toAbsolutePath().toString(), O_RDONLY);
+        if (fd < 0) {
+            return true;
+        }
+        try {
+            Memory map = new Memory(headerBytes + (long) extentCount * extentBytes);
+            long start = 0;
+            while (true) {
+                map.clear();
+                map.setLong(0, start);
+                map.setLong(8, Long.MAX_VALUE - start);
+                map.setInt(16, FIEMAP_FLAG_SYNC);
+                map.setInt(24, extentCount);
+                if (LinuxLibC.INSTANCE.ioctl(fd, new NativeLong(FS_IOC_FIEMAP), map) != 0) {
+                    return true;
+                }
+                int mapped = map.getInt(20);
+                if (mapped == 0) {
+                    return false;
+                }
+                for (int i = 0; i < mapped; i++) {
+                    long extent = headerBytes + (long) i * extentBytes;
+                    int flags = map.getInt(extent + 40);
+                    if ((flags & FIEMAP_EXTENT_SHARED) != 0) {
+                        return true;
+                    }
+                    if ((flags & FIEMAP_EXTENT_LAST) != 0) {
+                        return false;
+                    }
+                    start = map.getLong(extent) + map.getLong(extent + 16);
+                }
+            }
+        } finally {
+            LinuxLibC.INSTANCE.close(fd);
+        }
+    }
+
     /** st_blocks * 512 via statx(2), whose struct layout is the same on every architecture. -1 if unavailable. */
     private static long linuxAllocatedBytes(Path file) {
         final int AT_FDCWD = -100;
@@ -207,6 +272,7 @@ public final class NtfsSparseSupport {
         LinuxLibC INSTANCE = Native.load("c", LinuxLibC.class);
         int open(String pathname, int flags);
         int fallocate(int fd, int mode, long offset, long len);
+        int ioctl(int fd, NativeLong request, Object... argument);
         int close(int fd);
     }
 

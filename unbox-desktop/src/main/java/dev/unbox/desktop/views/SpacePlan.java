@@ -76,7 +76,8 @@ public record SpacePlan(
         long usual = keep || !known ? -1 : estimatedOutput;
         long files = known ? Math.max(0, extraNeeded - SPARE) : -1;
         // The archive's own space comes back at the end, but only helps when it is on the output drive
-        long returned = keep || has(warnings, "different drive") || has(warnings, "RAR5") ? 0 : archiveBytes;
+        long returned = keep || has(warnings, "different drive") || has(warnings, "shares its data")
+                || has(warnings, "RAR5") ? 0 : archiveBytes;
         long after = known ? Math.max(0, free + returned - estimatedOutput) : -1;
         return new SpacePlan(State.CHECKED, keep, usual, files, free, known ? extraNeeded : -1, after,
                 estimated, null, note, details);
@@ -103,6 +104,9 @@ public record SpacePlan(
         if (has(warnings, "different drive")) {
             return "The output folder is on another drive, so clearing the archive won't make room.";
         }
+        if (has(warnings, "shares its data")) {
+            return "A copy or snapshot uses the same data, so clearing the archive won't make room.";
+        }
         if (has(warnings, "RAR5")) {
             return "RAR5 archives are always kept. You need room for all the files.";
         }
@@ -111,6 +115,9 @@ public record SpacePlan(
         }
         if (has(warnings, "Sparse hole-punching requires")) {
             return "This drive can't free space inside a file, so you need room for all the files.";
+        }
+        if (has(warnings, "Btrfs can set aside")) {
+            return "Btrfs drives need some extra free space while unpacking.";
         }
         if (has(warnings, "Largest file")) {
             return "The largest file is bigger than the free space here.";

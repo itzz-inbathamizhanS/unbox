@@ -2,6 +2,7 @@ package dev.unbox.core;
 
 import dev.unbox.core.archive.SplitVolumeResolver;
 import dev.unbox.core.archive.UnboxEngine;
+import dev.unbox.core.fs.InPlaceShrinkChannel;
 import dev.unbox.core.fs.NtfsSparseSupport;
 import dev.unbox.core.model.ArchiveEntryInfo;
 import dev.unbox.core.model.ArchiveFormat;
@@ -197,7 +198,7 @@ class PreflightPeakTest {
             Files.createFile(archive);
         }
         return PreflightAnalyzer.analyzeLocal(archive, tempDir.resolve("out"), format, archiveSize, entries, false,
-                false, MB, volumes).extraSpaceNeededBytes() - BUFFER;
+                false, MB, volumes, false).extraSpaceNeededBytes() - BUFFER;
     }
 
     private static ArchiveEntryInfo entry(long size, long offset) {
@@ -268,6 +269,42 @@ class PreflightPeakTest {
         long lag = 3L * MB + 64 * 1024;
         assertEquals(lag, peak(ArchiveFormat.TAR, 100L * MB, List.of(), List.of()));
         assertEquals(300L * MB + lag, peak(ArchiveFormat.TAR_GZ, 100L * MB, List.of(), List.of()));
+    }
+
+    @Test
+    void sharedArchiveDataGetsNoCredit() throws Exception {
+        Path archive = Files.createFile(tempDir.resolve("shared"));
+        List<ArchiveEntryInfo> entries = List.of(entry(10L * MB, 0), entry(10L * MB, 10L * MB));
+        for (ArchiveFormat format : List.of(ArchiveFormat.ZIP, ArchiveFormat.SEVEN_Z, ArchiveFormat.TAR,
+                ArchiveFormat.SPLIT_ZIP, ArchiveFormat.SPLIT_SEVEN_Z)) {
+            PreflightReport report = PreflightAnalyzer.analyzeLocal(archive, tempDir, format, 20L * MB, entries, false,
+                    true, MB, volumes(4, 5L * MB), true);
+            assertTrue(report.extraSpaceNeededBytes() >= 20L * MB + BUFFER, format.toString());
+            assertTrue(report.warnings().stream().anyMatch(w -> w.contains("shares its data")), format.toString());
+        }
+        assertFalse(NtfsSparseSupport.sharesData(Files.write(archive, random(MB, 1))));
+    }
+
+    @Test
+    void manySmallFilesCountWithTheBlocksTheyOccupy() throws Exception {
+        List<ArchiveEntryInfo> entries = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            entries.add(entry(1, i));
+        }
+        assertEquals(1000L * 4096, peak(ArchiveFormat.SPLIT_ZIP, 1000, entries, List.of()));
+    }
+
+    @Test
+    void freedBytesAreNotCountedAgainWhenThePunchedTailIsCutOff() throws Exception {
+        Path file = Files.write(tempDir.resolve("freed"), random(8 * MB, 1));
+        try (InPlaceShrinkChannel channel = new InPlaceShrinkChannel(file, false)) {
+            channel.punchHole(3L * MB, 5L * MB);
+            channel.punchHole(5L * MB, 7L * MB);
+            channel.truncateTail(4L * MB); // through the middle of the first hole
+            assertEquals(NtfsSparseSupport.isSparseSupported(tempDir) ? 5L * MB : 4L * MB, channel.getBytesFreed());
+            channel.truncateTail(0);
+            assertEquals(8L * MB, channel.getBytesFreed());
+        }
     }
 
     // ---- measured ------------------------------------------------------------------------------------------------
@@ -341,7 +378,7 @@ class PreflightPeakTest {
         // checkLocal assumes the default 64 MB punch chunk, which would hide everything in archives this small
         PreflightReport report = engine.checkLocal(archive, out, null);
         long predicted = PreflightAnalyzer.analyzeLocal(archive, out, report.format(), total,
-                engine.listLocal(archive, null), false, true, MB, sizes).extraSpaceNeededBytes() - BUFFER;
+                engine.listLocal(archive, null), false, true, MB, sizes, false).extraSpaceNeededBytes() - BUFFER;
 
         boolean split = parts.size() > 1;
         long initial = onDisk(parts, split);

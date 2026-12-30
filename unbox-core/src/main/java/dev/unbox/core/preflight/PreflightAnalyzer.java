@@ -24,6 +24,9 @@ import java.util.function.LongUnaryOperator;
 public final class PreflightAnalyzer {
     private static final long SAFETY_BUFFER_BYTES = 128L * 1024L * 1024L; // 128 MB OS breathing room
 
+    private static final long FS_BLOCK_BYTES = 4096L;
+    private static final long BTRFS_MAX_EXTENT_BYTES = 128L * 1024L * 1024L;
+
     private PreflightAnalyzer() {
     }
 
@@ -67,6 +70,29 @@ public final class PreflightAnalyzer {
         } catch (IOException e) {
             return false;
         }
+    }
+
+    /**
+     * Space a filesystem may take for itself while an archive is unpacked in place. Btrfs reports unallocated space as
+     * free but hands it out in large chunks, and a chunk set aside for metadata (stored twice) no longer takes file
+     * data. Chunks grow with the disk, up to 1 GB. Btrfs also releases a freed range only once the whole extent it
+     * belongs to is unused.
+     */
+    static long fileSystemReserveBytes(String fsType, long totalBytes, boolean freesInsideFile) {
+        if (!fsType.toLowerCase(java.util.Locale.ROOT).contains("btrfs")) {
+            return 0L;
+        }
+        long metadata = Math.min(totalBytes / 4, 2L * 1024L * 1024L * 1024L);
+        return metadata + (freesInsideFile ? BTRFS_MAX_EXTENT_BYTES : 0L);
+    }
+
+    /** What files occupy beyond their size because space is handed out in blocks. Adds up with many small files. */
+    private static long blockRoundingBytes(List<ArchiveEntryInfo> entries) {
+        long extra = 0;
+        for (ArchiveEntryInfo e : entries) {
+            extra += (FS_BLOCK_BYTES - e.safeUncompressedSize() % FS_BLOCK_BYTES) % FS_BLOCK_BYTES;
+        }
+        return extra;
     }
 
     private static boolean isRar5(Path archivePath) {
@@ -214,12 +240,13 @@ public final class PreflightAnalyzer {
             long chunkBytes
     ) throws IOException {
         return analyzeLocal(archivePath, outputDir, format, archiveSizeBytes, entries, keepArchive,
-                midEntryFreeing, chunkBytes, List.of());
+                midEntryFreeing, chunkBytes, List.of(), false);
     }
 
     /**
      * @param volumeSizes sizes of a split set's volumes in order; without them no space is assumed to be freed while a
      *                    split archive is being extracted
+     * @param sharedData  whether other files or snapshots use the archive's data too, so that freeing it gains nothing
      */
     public static PreflightReport analyzeLocal(
             Path archivePath,
@@ -230,9 +257,11 @@ public final class PreflightAnalyzer {
             boolean keepArchive,
             boolean midEntryFreeing,
             long chunkBytes,
-            List<Long> volumeSizes
+            List<Long> volumeSizes,
+            boolean sharedData
     ) throws IOException {
-        long freeSpace = getUsableSpace(outputDir);
+        FileStore outputStore = Files.getFileStore(nearestExisting(outputDir));
+        long freeSpace = outputStore.getUsableSpace();
         long totalOutput = entries.stream().mapToLong(ArchiveEntryInfo::safeUncompressedSize).sum();
         long largest = entries.stream().mapToLong(ArchiveEntryInfo::safeUncompressedSize).max().orElse(0L);
 
@@ -244,6 +273,11 @@ public final class PreflightAnalyzer {
 
         // Freed archive bytes only help the output drive if the archive lives on that same drive
         boolean sameVolume = sameFileStore(archivePath, outputDir);
+        boolean freeingHelps = sameVolume && !sharedData;
+
+        // Only for runs that free the archive as they go: one that runs out of space halfway cannot be repeated
+        long fsReserve = fileSystemReserveBytes(outputStore.type(), outputStore.getTotalSpace(), !format.isSplit());
+        long reserve = fsReserve + blockRoundingBytes(entries);
 
         List<String> warnings = new ArrayList<>();
         PreflightReport.ShrinkStrategy strategy;
@@ -268,7 +302,7 @@ public final class PreflightAnalyzer {
         } else if (format.isSplit()) {
             strategy = PreflightReport.ShrinkStrategy.SPLIT_PART_CLEANUP;
             long peak = estimatedOutput;
-            if (sameVolume && !unknownSizes && !volumeSizes.isEmpty()) {
+            if (freeingHelps && !unknownSizes && !volumeSizes.isEmpty()) {
                 if (format == ArchiveFormat.SPLIT_SEVEN_Z) {
                     peak = sevenZipPeakBytes(entries, sevenZipLength(archivePath, archiveSizeBytes),
                             position -> volumesPassed(volumeSizes, position));
@@ -276,16 +310,16 @@ public final class PreflightAnalyzer {
                     peak = splitZipPeakBytes(entries, volumeSizes);
                 }
             }
-            extraNeeded = peak + SAFETY_BUFFER_BYTES;
+            extraNeeded = peak + SAFETY_BUFFER_BYTES + reserve;
             feasible = freeSpace >= extraNeeded;
         } else if (format == ArchiveFormat.ZIP) {
             strategy = PreflightReport.ShrinkStrategy.REVERSE_TRUNCATE;
             boolean punching = sparseCapable && midEntryFreeing
                     && entries.stream().noneMatch(ArchiveEntryInfo::encrypted);
-            long peak = sameVolume && !unknownSizes
+            long peak = freeingHelps && !unknownSizes
                     ? zipPeakBytes(entries, archiveSizeBytes, punching, chunkBytes)
                     : estimatedOutput;
-            extraNeeded = Math.max(0L, peak) + SAFETY_BUFFER_BYTES;
+            extraNeeded = Math.max(0L, peak) + SAFETY_BUFFER_BYTES + reserve;
             feasible = freeSpace >= extraNeeded;
             if (largest > freeSpace && !punching) {
                 warnings.add("Largest file inside ZIP (" + UnboxUtils.formatBytes(largest)
@@ -297,21 +331,30 @@ public final class PreflightAnalyzer {
             long peak = estimatedOutput;
             if (!sparseCapable) {
                 warnings.add("Sparse hole-punching requires NTFS/ReFS (Windows) or ext4/xfs/btrfs (Linux); full output free space required on this drive.");
-            } else if (sameVolume && format.isTarFamily()) {
+            } else if (freeingHelps && format.isTarFamily()) {
                 // Freed continuously while reading, and a compressed stream is no larger than what it decodes to, so
                 // output is never further ahead of freeing than its final difference plus the punching lag
                 long lag = chunkBytes + 2L * 1024L * 1024L + 64L * 1024L;
                 peak = Math.min(estimatedOutput, Math.max(0L, estimatedOutput - archiveSizeBytes) + lag);
-            } else if (sameVolume && format == ArchiveFormat.SEVEN_Z && !unknownSizes) {
+            } else if (freeingHelps && format == ArchiveFormat.SEVEN_Z && !unknownSizes) {
                 // Punched between entries, a chunk at a time, always staying behind the read position
                 long lag = InPlaceShrinkChannel.READ_BEHIND_MARGIN_BYTES + chunkBytes + 128L * 1024L;
                 peak = sevenZipPeakBytes(entries, sevenZipLength(archivePath, archiveSizeBytes),
                         position -> Math.max(0L, position - lag));
             }
-            extraNeeded = peak + SAFETY_BUFFER_BYTES;
+            extraNeeded = peak + SAFETY_BUFFER_BYTES + reserve;
             feasible = freeSpace >= extraNeeded;
         }
 
+        if (fsReserve > 0 && strategy != PreflightReport.ShrinkStrategy.KEEP_ORIGINAL
+                && strategy != PreflightReport.ShrinkStrategy.DELETE_AFTER_VERIFY) {
+            warnings.add("Btrfs can set aside free space for itself while files are written, so "
+                    + UnboxUtils.formatBytes(fsReserve) + " more free space is required on this drive.");
+        }
+        if (!keepArchive && sameVolume && sharedData) {
+            warnings.add("The archive shares its data with a copy or a snapshot, so freeing it does not create room for "
+                    + "the output: free space for the full output is required.");
+        }
         if (!keepArchive && !sameVolume) {
             warnings.add("The output folder is on a different drive than the archive, so freeing the archive does not "
                     + "create room for the output: free space for the full output is required.");

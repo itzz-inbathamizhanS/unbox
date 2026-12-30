@@ -2,6 +2,7 @@ package dev.unbox.core.archive;
 
 import dev.unbox.core.fs.ForwardHolePunchingInputStream;
 import dev.unbox.core.fs.InPlaceShrinkChannel;
+import dev.unbox.core.fs.NtfsSparseSupport;
 import dev.unbox.core.http.HttpProbeResult;
 import dev.unbox.core.http.HttpRangeClient;
 import dev.unbox.core.http.HttpRangeSeekableChannel;
@@ -227,9 +228,13 @@ public class UnboxEngine {
         for (Path volume : local.volumes()) {
             volumeSizes.add(Files.size(volume));
         }
+        boolean sharedData = false;
+        for (Path volume : local.volumes()) {
+            sharedData |= !options.keepArchive() && NtfsSparseSupport.sharesData(volume);
+        }
         boolean noPassword = options.password() == null || options.password().isEmpty();
         return PreflightAnalyzer.analyzeLocal(abs, options.outputDir(), local.format(), local.totalSize(),
-                local.entries(), options.keepArchive(), noPassword, options.holePunchChunkBytes(), volumeSizes);
+                local.entries(), options.keepArchive(), noPassword, options.holePunchChunkBytes(), volumeSizes, sharedData);
     }
 
     public List<ArchiveEntryInfo> listLocal(Path archivePath, String password) throws IOException {
