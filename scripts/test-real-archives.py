@@ -45,15 +45,21 @@ def run(work, source, name, contents, options, volumes):
     folder = work / name
     folder.mkdir()
     archive = folder / ("test.zip" if "-tzip" in options else "test.7z")
-    subprocess.run([seven_zip, "a", "-mx1", *options, str(archive), *contents], cwd=source, check=True,
+    # Below level 3, 7-Zip can put every large file in its own block, even with -ms=on
+    level = "-mx3" if "-ms=on" in options else "-mx1"
+    subprocess.run([seven_zip, "a", level, *options, str(archive), *contents], cwd=source, check=True,
                    stdout=subprocess.DEVNULL)
+    problems = []
+    if "-ms=on" in options:
+        listing = subprocess.run([seven_zip, "l", "-slt", str(archive)], check=True, stdout=subprocess.PIPE)
+        if not re.search(rb"^Solid = \+", listing.stdout, re.MULTILINE):
+            problems.append("7-Zip did not make a solid archive, so this did not test what it should")
     if volumes:
         archive = split(archive)
     out = folder / "out"
     result = subprocess.run(["java", "-jar", str(jar), "unpack", str(archive), "-o", str(out), "-y"],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     log = result.stdout.decode("utf-8", "replace")
-    problems = []
     if result.returncode != 0:
         problems.append(f"exit code {result.returncode}: {log[-400:]}")
     expected = [p for c in contents for p in ([source / c] if (source / c).is_file() else (source / c).rglob("*"))
@@ -80,7 +86,7 @@ flat = everything[1:]
 cases = [
     ("solid 7z with a folder", everything, ["-ms=on"], False),
     ("solid 7z without a folder", flat, ["-ms=on"], False),
-    ("stored solid 7z", flat, ["-mx0", "-ms=on"], False),
+    ("stored 7z", flat, ["-mx0"], False),
     ("non-solid 7z", everything, ["-ms=off"], False),
     ("split solid 7z with a folder", everything, ["-ms=on"], True),
     ("split solid 7z without a folder", flat, ["-ms=on"], True),
